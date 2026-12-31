@@ -1,0 +1,788 @@
+From d4e2e2296d5c90e9154eed51ea95ffb8388ccce8 Mon Sep 17 00:00:00 2001
+From: kingjx8484 <kingjx8484@users.noreply.github.com>
+Date: Fri, 1 Jan 2027 00:24:20 +0800
+Subject: [PATCH 2/2] Adapt for machines without Touch ID or notch
+
+---
+ ADAPT-NOTES.md                                | 269 ++++++++++++++++++
+ README.md                                     |  12 +-
+ glance/FaceUnlockCoordinator.swift            |  15 +-
+ glance/NotchOverlay/NotchGeometry.swift       |  35 ++-
+ .../NotchOverlay/NotchOverlayController.swift |   6 +-
+ .../NotchOverlay/NotchWindowController.swift  |  14 +-
+ .../IntroSweepWindowController.swift          |   2 +-
+ glance/Onboarding/OnboardingController.swift  |   2 +-
+ glance/Onboarding/OnboardingStepViews.swift   |   5 +-
+ glance/POCController.swift                    |   2 +-
+ glance/SecureCredentialManager.swift          |  29 +-
+ glance/SecureFaceStore.swift                  |   2 +-
+ glance/SessionAutoLocker.swift                |   2 +-
+ .../Settings/Pages/GeneralSettingsPage.swift  |  11 +-
+ .../Settings/Pages/PasswordSettingsPage.swift |   1 +
+ .../Settings/Pages/PlacesSettingsPage.swift   |   4 +
+ glance/glanceApp.swift                        |   2 +-
+ 17 files changed, 356 insertions(+), 57 deletions(-)
+ create mode 100644 ADAPT-NOTES.md
+
+diff --git a/ADAPT-NOTES.md b/ADAPT-NOTES.md
+new file mode 100644
+index 0000000..3b95b8e
+--- /dev/null
++++ b/ADAPT-NOTES.md
+@@ -0,0 +1,269 @@
++# Glance stage 2: compatibility review
++
++## Summary
++
++**9 findings addressed or already supported; 4 deferred.** The target is an
++arm64 Mac-compatible machine with no Touch ID, Secure Enclave or notch and a
++standard front camera. The comparison is against the stage 1 build `ae7ea07`;
++its CPU policy (`CPU-FORK-NOTES.md:5`) is separate from these changes. References
++below point to the stage 2 working tree.
++
++The existing macOS password path remains available. Stage 2 checks the result
++explicitly, names the available authentication method and uses a floating pill
++when no valid notch is reported. Normal Touch ID and notch operation retain
++the upstream authentication policy, geometry and scan decisions. Help text and
++invalid-display handling are intentionally different. No desktop-specific lock
++default needed changing. **First device check:** confirm password setup and
++protected Keychain readback after relaunch on the actual target.
++
++Severity describes impact: **High** blocks setup or use, **Medium** can stop a
++feature or select the wrong device, **Low** is guidance or usability, **Info**
++means the existing path fits. **Fixed** includes requirements the code already
++met. **Deferred** means no change was justified without more evidence or a
++separate product decision. These statuses do not imply on-device testing.
++
++## 1. LocalAuthentication and Keychain
++
++**Info — Fixed: Mac password fallback.** The shared session authorization entry point is
++`glance/SecureCredentialManager.swift:126`: an existing session returns early;
++otherwise `LAContext` evaluates `.deviceOwnerAuthentication` (line 130). Launch
++and Settings go through `glance/glanceApp.swift:381` and `glance/POCController.swift:46`.
++Enrollment, setup, Your Face and Face Lab call the same gate directly
++(`glance/Onboarding/OnboardingController.swift:286`, `glance/Onboarding/OnboardingController.swift:1331`,
++`glance/Settings/Pages/YourFaceSettingsPage.swift:249`, `glance/FaceLabController.swift:132`).
++The existing policy lets macOS offer the account password without biometrics.
++The call now explicitly requires a `true` result before any session-key access.
++Neither cancellation nor a failed evaluation starts a second prompt or unlocks
++the session. Biometry availability affects text only, never enrollment or access.
++
++**High if unsupported — Deferred: protected Keychain verification.**
++`glance/SecureCredentialManager.swift:136` reads with the authenticated context;
++line 150 creates a 256-bit `SymmetricKey` on first use and line 160 reads it back
++before caching it. `glance/KeychainManager.swift:54` passes the context to a
++generic-password query; `glance/KeychainManager.swift:145` uses
++`kSecAttrAccessibleWhenUnlockedThisDeviceOnly` with `.userPresence`. Apple's
++`LAPolicy.deviceOwnerAuthentication` and `SecAccessControlCreateFlags.userPresence`
++documentation allows password authentication without enrolled biometrics. The app
++does not request a Secure Enclave key or token. That does not prove this target's
++OS and signing configuration support the whole transaction. Policy errors are
++collapsed to one failure (`glance/SecureCredentialManager.swift:131`); enrollment-only
++flows return `false` without an explanation (`glance/Onboarding/OnboardingController.swift:289`).
++This needs a signed build on the target. If a failure is reproduced, distinguish
++unavailable authentication from cancellation in the UI. Do not replace an existing
++key or retry unprotected. No Keychain changes were made.
++
++**Low — Fixed: wording no longer requires Touch ID.**
++`glance/SecureCredentialManager.swift:119` uses `LAEnvironment` only to label the
++method: “Touch ID” when usable and “your Mac password” otherwise. See the menu (`glance/glanceApp.swift:423`),
++idle notice (`glance/SessionAutoLocker.swift:71`), locked-state messages
++(`glance/POCController.swift:114`, `glance/SecureCredentialManager.swift:25`,
++`glance/SecureFaceStore.swift:17`) and setup guidance (`README.md:70`, `README.md:76`,
++`README.md:90`, `README.md:166`).
++The security comparison at `glance/Onboarding/OnboardingStepViews.swift:111` is
++not a hardware requirement.
++
++## 2. NotchOverlay on a notchless display
++
++**Info — Fixed: validate the cutout before choosing a notch.**
++`glance/NotchOverlay/NotchGeometry.swift:237` now requires a positive finite top
++inset, two nonempty auxiliary regions and a positive finite gap narrower than the
++display. Missing or invalid data yields the existing `.pill`, not a screen-wide
++notch. Valid notch dimensions use the original formula. Unpinned selection uses
++the same check, then `NSScreen.main` (line 277). The closed pill is 80 × 24 pt,
++3 pt below the top edge; the full scan is 160 × 160 pt (line 43). The window is
++centered on the screen's top edge (`glance/NotchOverlay/NotchWindowController.swift:181`).
++Arming docks the pill; disarming slides it away (`glance/NotchOverlay/NotchOverlayController.swift:123`).
++Onboarding has pill-specific sizing (`glance/Onboarding/OnboardingMetrics.swift:55`)
++and receives the style from `glance/NotchOverlay/NotchOverlayView.swift:330`.
++
++**Medium, conditional — Fixed: setup with a disconnected display pin.** A fresh
++install has no pin (`glance/Settings/GlanceSettings.swift:394`). The final review
++separated the temporary camera-display override and last-resort first screen into
++`onboardingScreen()` (`glance/NotchOverlay/NotchGeometry.swift:258`). Setup can use
++the main or first connected screen if a saved pin is missing. The window selects
++its mode **before** measuring and priming (`glance/NotchOverlay/NotchOverlayController.swift:288`).
++Sizing and repositioning use the same resolver (`glance/NotchOverlay/NotchWindowController.swift:103`,
++line 182), as do step sizing (`glance/Onboarding/OnboardingController.swift:327`)
++and the intro sweep (`glance/Onboarding/IntroSweepWindowController.swift:24`).
++Arming and standalone previews reset the mode (controller lines 127 and 268).
++Setup does not clear the pin. The regular resolver (`glance/NotchOverlay/NotchGeometry.swift:267`)
++still returns `nil` when the pin is disconnected, so neither automatic nor Space
++triggers can use the setup fallback
++(`glance/FaceUnlockCoordinator.swift:142`, `glance/FaceUnlockCoordinator.swift:237`).
++Use General → Display on → Main display to clear a stale pin
++(`glance/Settings/Pages/GeneralSettingsPage.swift:249`).
++
++**Low — Fixed: retry instructions follow the display.** Hover activates the visible panel
++in either style (`glance/NotchOverlay/NotchOverlayView.swift:365`), subject to
++`retryOnHover` (`glance/NotchOverlay/NotchOverlayController.swift:383`). Settings
++uses “Retry on hover” without a notch (`glance/Settings/Pages/GeneralSettingsPage.swift:241`).
++Failure messages name the pill or notch and omit the hint if the overlay or retry
++is disabled (`glance/FaceUnlockCoordinator.swift:368`). Retry logic is unchanged.
++
++## 3. Session auto-lock and Trusted Places
++
++**Low — Fixed: explain Glance session inactivity.** The default
++is 30 days; options are 7, 14, 30 days or Never (`glance/Settings/GlanceSettings.swift:13`,
++`glance/Settings/GlanceSettings.swift:398`). Caching the key and successfully reading
++the stored password reset the clock, not typing or moving the mouse
++(`glance/SecureCredentialManager.swift:71`, `glance/SecureCredentialManager.swift:204`).
++`glance/SessionAutoLocker.swift:18` checks at initialization, every five minutes
++and on system wake; elapsed sleep counts. It locks Glance, not macOS (line 47).
++An always-on machine needs no lid event. Regular use can keep the session active
++indefinitely; even Never does not survive relaunch (`glance/glanceApp.swift:378`).
++The slider help (`glance/Settings/Pages/PasswordSettingsPage.swift:105`) and
++`README.md:90` now explain the timer. No default or stored preference changed:
++defaulting to Never would weaken idle protection, not fix a laptop dependency.
++
++**Low — Fixed: explain immediate scanning on lock.** Wake and lock are both
++selected by default, Space is not (`glance/Settings/GlanceSettings.swift:369`).
++Screen lock, screensaver stop, display wake and system wake are observed without
++a lid sensor (`glance/LockMonitor.swift:61`, `glance/LockMonitor.swift:92`).
++`glance/FaceUnlockCoordinator.swift:170` can auto-scan while the person who just
++locked the Mac is still facing the camera. This does not lock the Glance session.
++Pill onboarding explains On lock (`glance/Onboarding/OnboardingStepViews.swift:751`);
++`README.md:77` explains wake-only selection. Trigger defaults and saved choices are unchanged.
++
++**Medium, opt-in only — Fixed: explain an empty Places configuration.** Places
++and its lock-screen notice default **off**, both rule lists empty
++(`glance/Settings/GlanceSettings.swift:411`). Off means `.notRequired`. After
++Location authorization, turning it on immediately tries to trust the current SSID
++(`glance/Places/PlacesMonitor.swift:132`, lines 162 and 176). CoreWLAN can return
++no SSID; Ethernet isn't a rule (`glance/Places/PlacesMonitor.swift:264`). Without
++a matching SSID or sufficiently accurate saved location, Glance pauses. Missing
++permission and pending checks also block scans (`glance/Places/PlacesMonitor.swift:66`,
++lines 395 and 420; `glance/FaceUnlockCoordinator.swift:155`). System sleep clears
++both signals; wake refreshes them, while display-only wake refreshes the SSID
++(`glance/Places/PlacesMonitor.swift:315`). When authorized but no rules exist,
++Settings explains the pause and points to the existing controls
++(`glance/Settings/Pages/PlacesSettingsPage.swift:171`, lines 156, 276 and 305).
++No network is implicitly trusted for having a wired connection. The gate still
++fails closed, including the final pre-unlock check (`glance/FaceUnlockCoordinator.swift:498`).
++
++## 4. Camera selection
++
++**Info — Fixed (already supported): a single standard camera.** All three saved IDs start unset
++(`glance/Settings/GlanceSettings.swift:400`). Discovery includes built-in wide-angle,
++external and Continuity video devices with `.unspecified` position; no name or
++`.front` requirement. Disconnected and suspended devices are skipped, as is
++Continuity while locked (`glance/CameraDeviceCatalog.swift:40`, line 68).
++Onboarding, preview, Face Lab and scans all start `CameraManager`
++(`glance/Onboarding/OnboardingController.swift:775`, `glance/Settings/Pages/CameraSettingsPage.swift:114`,
++`glance/FaceLabController.swift:107`, `glance/FaceUnlockCoordinator.swift:307`).
++It rediscovers at attachment (`glance/CameraManager.swift:228`, `glance/CameraDeviceCatalog.swift:78`).
++No changes needed for a sole usable camera; permission and availability checks remain in place.
++
++**Medium, multiple cameras — Deferred: “System default” is a display heuristic.**
++`glance/CameraDeviceCatalog.swift:54` classifies `NSScreen.main` (unknown means
++built-in), not the pinned overlay display. Line 86 tries the corresponding display
++override, then the global ID. Line 103 ranks usable devices: built-in first on a
++built-in screen, external first otherwise, Continuity last. `AVCaptureDevice.default(for: .video)`
++is consulted only for an empty candidate list. Another webcam can therefore win
++over the system front camera even with “System default” selected
++(`glance/Onboarding/OnboardingControls.swift:112`, `glance/Settings/Pages/CameraSettingsPage.swift:139`).
++Changing priority could silently switch cameras on existing Macs. If a multi-camera
++change is requested, after explicit IDs prefer a usable non-Continuity system video
++default before the heuristic. Label an unset display override “Use default camera”
++since it inherits the global choice. Selecting the front camera explicitly already
++works if the corresponding display override is clear.
++
++**Low — Deferred: onboarding can describe a different camera from capture.**
++`glance/Onboarding/OnboardingController.swift:875` labels the global choice or
++fallback; lines 901 and 912 use that choice to pin a built-in camera to a built-in
++screen only with multiple displays. This skips display overrides and can use a
++stale ID. This needs multi-display testing alongside the selection policy above;
++the target's single-camera path does not require a new resolver. A follow-up can
++use the capture resolver for the effective label and temporary pin.
++
++**Medium, conditional — Deferred: built-in camera format recovery.**
++`glance/CameraManager.swift:333` selects a custom capture format. After no first
++frame, the watchdog retries but excludes `.builtInWideAngleCamera` from conservative
++format recovery (`glance/CameraManager.swift:401`, lines 412 and 423). No such
++failure is confirmed on this camera. Only consider a conservative retry after
++reproducing repeated no-frame starts; changing capture quality is outside this fix.
++
++## Final self-review
++
++Manual Swift and source-diff review on Linux, **not** a build or hardware test.
++
++- **Upstream parity:** usable Touch ID retains the Touch ID label. Valid notch
++  screens keep the original width calculation, height, position, animation and
++  hover action. Only the status text changed in the recognition coordinator.
++  Triggers, idle expiry, Places decisions, camera selection, thresholds, liveness
++  and the authoritative lock checks are unchanged from stage 1.
++- **Credentials:** one owner-authentication evaluation, no biometric prerequisite.
++  A false result or error stops before the session-key lookup. The same context is
++  used for existing-key and first-write readback. The missing-key guard remains
++  (`glance/SecureCredentialManager.swift:145`). Keychain service/accounts, access
++  group, `.userPresence`, device-only accessibility, AES-GCM and encrypted face
++  storage are unchanged. No new secret storage, logging or migration. Lock-screen
++  use still requires an open Glance session and a live lock check
++  (`glance/FaceUnlockCoordinator.swift:508`, `glance/POCController.swift:139`).
++- **Swift:** checked changed call sites, optional screen/biometry handling and
++  access levels against the macOS 15 deployment target and main-actor default
++  (`glance.xcodeproj/project.pbxproj:204`, line 301). `LocalAuthentication` is
++  imported where `LAEnvironment` and `LAContext` are used. The method label is
++  `nonisolated` for notification callbacks and error descriptions. AppKit screen
++  selection stays on the main actor; the shared geometry getter and presentation
++  method are module-visible, while the window's mode and target remain private.
++  The build must still confirm type checking and SDK integration.
++
++### Deferred items
++
++1. **Protected Keychain readback:** requires the signed target build. A failure
++   is a release blocker for that device, not a reason to remove access control.
++2. **Multi-camera priority:** changing the display heuristic could switch an
++   existing user's camera. Test with a second webcam before choosing a policy.
++3. **Picker versus capture:** compare display-specific overrides, stale IDs and
++   the onboarding label on multiple displays before changing the resolver.
++4. **Built-in format recovery:** reproduce a repeated no-frame start before
++   changing the capture format or retry behavior.
++
++## On-device verification (pending)
++
++Use a dedicated local test account with a known working Mac password. Keep a
++known-good, equivalently signed stage 1 app available. Build and run a **signed**
++`glance` scheme on the target and a notched Touch ID Mac; use the same signing
++team, bundle ID and Keychain access group across builds on each machine. Test an
++already logged-in account's lock screen, not FileVault or initial login. Record
++pass/fail and non-sensitive error codes only, never passwords, face data or keys.
++
++1. **Enrollment and cancellation.** Grant Camera and Accessibility. Confirm the
++   front-camera preview and complete the guided poses. On the password step,
++   cancel the separate macOS prompt once: setup must not complete. Retry and
++   authenticate with the Mac password. On the comparison Mac, test Touch ID and
++   the system password option separately. Finish setup with liveness enabled.
++   Quit and relaunch; cancel once and confirm Glance stays off. Turn it back on
++   and verify the same enrollment is available without re-entering it.
++2. **Lock-screen unlock.** With Glance on, Places off and On lock selected, lock
++   the Mac while out of view. Present the enrolled live face. Expect one unlock,
++   camera stop and overlay dismissal. Check the floating pill on the target and
++   normal notch on the comparison Mac. Repeat with Minimal and Original styles.
++   With Glance turned off, locking must not start a scan; unlock manually.
++3. **Wake.** Select only On wake, lock and let the display sleep. Wake it while
++   still locked and confirm one scan starts with fresh frames. Repeat after
++   system sleep. A short sleep should not expire a recent Glance session. Check
++   that the camera stops after success or timeout and the next wake still works.
++4. **Wrong face and no face.** With auto-retry off and the enrolled person out
++   of frame, have a consenting unenrolled person face the camera. Repeat with
++   nobody in view. The Mac must stay locked, with no password submission. Check
++   failure or timeout, hover retry when enabled, and manual password recovery.
++   Stop testing and turn Glance off if an unexpected unlock occurs.
++5. **Other gates.** If available, pin a second display and disconnect it. Setup
++   must remain visible; a new locked scan must not start on another display.
++   Restore Main display. Check that Places is initially off; with it enabled and
++   no matching rule, expect a pause, not a session lock. Restore test settings.
++
++### Rollback and verification
++
++1. Unlock macOS manually, turn Glance off and **Quit** it. Restore the previous
++   signed app at the same path. If rebuilding, use `ae7ea07` in a separate
++   checkout with the same signing identity and entitlements. Do not run both
++   copies, remove the password, clear app data or delete Keychain items.
++2. Launch the prior build, authenticate normally and confirm the saved face and
++   preferences are still present. Recheck Camera and Accessibility permissions;
++   repeat a normal lock/unlock and a wrong-face rejection. No data conversion or
++   preference migration is required by stage 2.
++3. If the prior build cannot read the session key, quit it and use the Mac
++   password. Check the build identity and Keychain access group before retrying;
++   leave the encrypted data intact.
+diff --git a/README.md b/README.md
+index 24e893e..bc0dba4 100644
+--- a/README.md
++++ b/README.md
+@@ -26,7 +26,7 @@
+ 
+ **Glance is a free, open-source macOS app that unlocks your Mac with your face using your webcam, like Face ID on iPhone.** It runs entirely on-device and needs macOS 15+ on an Apple Silicon or Intel Mac.
+ 
+-Unlock your Mac with a glance — no typing, no reaching for the Touch ID key. Face recognition uses Apple's Vision and Core ML frameworks, so your face data and your Mac password never touch the internet. The UI lives in your MacBook's notch, with fluid Dynamic Island–style animations.
++Unlock your Mac with a glance — no typing, no reaching for the Touch ID key. Face recognition uses Apple's Vision and Core ML frameworks, so your face data and your Mac password never touch the internet. The UI appears in the notch or in a floating pill on displays without one.
+ 
+ https://github.com/user-attachments/assets/e12a840d-4e03-4295-8bb9-c85986caa1b5
+ 
+@@ -67,14 +67,14 @@ Open the `.dmg` file and drag Glance to `/Applications`, then open it.
+ |---|---|
+ | **Camera** | To see your face. Frames are processed in memory and never written to disk. |
+ | **Accessibility** | To type your password into the lock screen. |
+-| **Touch ID** | Gates the key that encrypts your face data and password. |
++| **Mac password or Touch ID** | macOS authenticates you before Glance can access the key that protects your face data and password. |
+ | **Location** | Optional. Only used by Trusted places to check where you are and which Wi-Fi you're on. |
+ 
+ ## How it works
+ 
+ 1. Launch the app and follow the onboarding to enroll your face. Glance guides you through capturing your face, turning your head in nine directions. Each frame becomes a 512-number *embedding* — a mathematical fingerprint — and the image is thrown away.
+-2. Enter your Mac password once, encrypted behind Touch ID.
+-3. When your Mac locks or wakes from sleep, the animation appears in the notch and starts searching for a face.
++2. Enter the Mac password Glance will use to unlock your Mac. Confirm the separate macOS authentication prompt with Touch ID or your Mac password.
++3. By default, Glance scans when your Mac locks or wakes. For wake-only scans, select only **On wake** under Triggers.
+ 4. If it's you — and the liveness checks agree you're a real person — Glance types the password and you're in.
+ 
+ ## Features
+@@ -87,7 +87,7 @@ Open the `.dmg` file and drag Glance to `/Applications`, then open it.
+ | **Liveness checks** | Watches for the motion and reflections that separate a real face from a photo. *Light* or *Heavy* strictness, or off. |
+ | **Notch UI** | A closed pill that expands into a scan animation with success and failure states. Hover to retry — or turn animations off entirely and Glance stays invisible. |
+ | **Camera & display** | Choose which camera to use, including external webcams, or different cameras for the built-in display vs. an external monitor. |
+-| **Auto-locking sessions** | The Touch ID session re-locks itself after an idle period you choose, so an unattended Mac doesn't stay authorized forever. |
++| **Auto-locking sessions** | By default, Glance turns off after 30 days without session authentication or a successful read of your saved password. Sleep counts. This does not lock your Mac. |
+ | **Trackpad haptics** | Hovering over the notch will trigger haptics |
+ | **Edge light** | Lights up the edges of your screen when it's too dark for the camera to see your face. |
+ | **Notchless Mac support** | On Macs without a notch, Glance shows a pill-shaped, Dynamic Island–style design instead. |
+@@ -163,7 +163,7 @@ Yes. It runs on Apple Silicon and Intel Macs with macOS 15 Sequoia or later. On
+ No. Mac webcams can't capture depth, so Glance can't match Face ID's security. It blocks printed photos and photos on a phone screen with reasonable confidence, but not reliably a video of you. Treat it as a convenience feature.
+ 
+ **Does Glance upload my face or password?**
+-No. Face recognition runs on-device with Vision and Core ML. Camera images are never stored, face embeddings are encrypted with AES-GCM, and your password is encrypted with a key kept in the macOS Keychain behind Touch ID.
++No. Face recognition runs on-device with Vision and Core ML. Camera images are never stored, face embeddings are encrypted with AES-GCM, and your password is encrypted with a key protected by macOS Keychain user presence (Touch ID or your Mac password).
+ 
+ More answers at [tryglance.app/faq](https://tryglance.app/faq).
+ 
+diff --git a/glance/FaceUnlockCoordinator.swift b/glance/FaceUnlockCoordinator.swift
+index 494ddb9..484243e 100644
+--- a/glance/FaceUnlockCoordinator.swift
++++ b/glance/FaceUnlockCoordinator.swift
+@@ -339,28 +339,25 @@ final class FaceUnlockCoordinator {
+                 NotchOverlayController.shared.finish(success: true)
+             }
+         case .consistentlyWrongFace:
+-            statusMessage = "Face not recognized."
++            statusMessage = failureMessage("Face not recognized", showsUI: showsUI)
+             if showsUI {
+                 NotchOverlayController.shared.finish(success: false)
+-                statusMessage = "Face not recognized — hover the notch to try again."
+                 scheduleAutoRetryIfEnabled(after: NotchOverlayController.shared.failureHoldDuration)
+             } else {
+                 scheduleAutoRetryIfEnabled(after: headlessRetryDelay)
+             }
+         case .spoofSuspected:
+-            statusMessage = "Couldn't confirm a live face."
++            statusMessage = failureMessage("Couldn't confirm a live face", showsUI: showsUI)
+             if showsUI {
+                 NotchOverlayController.shared.finish(success: false)
+-                statusMessage = "Couldn't confirm a live face — hover the notch to try again."
+                 scheduleAutoRetryIfEnabled(after: NotchOverlayController.shared.failureHoldDuration)
+             } else {
+                 scheduleAutoRetryIfEnabled(after: headlessRetryDelay)
+             }
+         case .noResolution:
+-            statusMessage = "No face detected."
++            statusMessage = failureMessage("No face detected", showsUI: showsUI)
+             if showsUI {
+                 // No explicit collapse call: NotchOverlayController's own scanning timeout fires on the same mark and collapses itself.
+-                statusMessage = "No face detected — hover the notch to try again."
+                 scheduleAutoRetryIfEnabled(after: NotchOverlayController.shared.collapseAnimationDuration)
+             } else {
+                 scheduleAutoRetryIfEnabled(after: headlessRetryDelay)
+@@ -368,6 +365,12 @@ final class FaceUnlockCoordinator {
+         }
+     }
+ 
++    private func failureMessage(_ reason: String, showsUI: Bool) -> String {
++        guard showsUI, GlanceSettings.shared.retryOnHover else { return reason + "." }
++        let target = NotchOverlayController.shared.geometry.isPhysicalNotch ? "notch" : "pill"
++        return "\(reason) — hover the \(target) to try again."
++    }
++
+     /// `delay` waits out whatever the overlay is still showing so the retry doesn't start underneath the previous outcome.
+     private func scheduleAutoRetryIfEnabled(after delay: Duration) {
+         guard GlanceSettings.shared.autoRetryOnce, !hasAutoRetriedForCurrentLock else { return }
+diff --git a/glance/NotchOverlay/NotchGeometry.swift b/glance/NotchOverlay/NotchGeometry.swift
+index d086039..a368482 100644
+--- a/glance/NotchOverlay/NotchGeometry.swift
++++ b/glance/NotchOverlay/NotchGeometry.swift
+@@ -228,27 +228,23 @@ struct NotchGeometry {
+         }
+     }
+ 
++    private static let pill = NotchGeometry(closedSize: pillClosedSize, isPhysicalNotch: false)
++
+     static func forMainScreen() -> NotchGeometry {
+-        guard let screen = NSScreen.main else {
+-            return NotchGeometry(closedSize: pillClosedSize, isPhysicalNotch: false)
+-        }
+-        return forScreen(screen)
++        NSScreen.main.map(forScreen) ?? .pill
+     }
+ 
+     static func forScreen(_ screen: NSScreen) -> NotchGeometry {
+-        guard screen.safeAreaInsets.top > 0 else {
+-            return NotchGeometry(closedSize: pillClosedSize, isPhysicalNotch: false)
+-        }
++        let height = screen.safeAreaInsets.top
++        guard height.isFinite, height > 0,
++              let left = screen.auxiliaryTopLeftArea, !left.isEmpty,
++              let right = screen.auxiliaryTopRightArea, !right.isEmpty else { return .pill }
+ 
+-        // Width derived from the menu-bar areas flanking the notch — nil/empty on
+-        // displays without one, hence the safeAreaInsets check above.
+-        let leftPadding = screen.auxiliaryTopLeftArea?.width ?? 0
+-        let rightPadding = screen.auxiliaryTopRightArea?.width ?? 0
+         // These are all AppKit point values. Do not impose a model-derived minimum:
+         // the camera housing on a 13-inch MacBook Air is legitimately narrower than
+         // the 200-point housing on several MacBook Pro models.
+-        let width = screen.frame.width - leftPadding - rightPadding
+-        let height = screen.safeAreaInsets.top
++        let width = screen.frame.width - left.width - right.width
++        guard width.isFinite, width > 0, width < screen.frame.width else { return .pill }
+ 
+         return NotchGeometry(closedSize: CGSize(width: width, height: height), isPhysicalNotch: true)
+     }
+@@ -258,14 +254,17 @@ struct NotchGeometry {
+     @MainActor
+     static var onboardingScreenOverrideID: String?
+ 
+-    /// Picks the screen the overlay should show on. Onboarding's temporary override wins while set. If a display is
+-    /// pinned (`GlanceSettings.preferredDisplayID`), it's used only if still connected — no fallback. Otherwise: the
+-    /// physical notch if any display has one, else the primary screen.
+     @MainActor
+-    static func preferredScreen() -> NSScreen? {
++    static func onboardingScreen() -> NSScreen? {
+         if let overrideID = onboardingScreenOverrideID, let screen = NSScreen.screen(withStoredID: overrideID) {
+             return screen
+         }
++        return preferredScreen() ?? NSScreen.main ?? NSScreen.screens.first
++    }
++
++    /// Honor a pinned display without fallback. Otherwise prefer a physical notch, then the main screen.
++    @MainActor
++    static func preferredScreen() -> NSScreen? {
+         if let targetID = GlanceSettings.shared.preferredDisplayID {
+             let screen = NSScreen.screen(withStoredID: targetID)
+             // A pin saved before display UUIDs were used: rewrite it now that it's matched, so it survives the next
+@@ -275,7 +274,7 @@ struct NotchGeometry {
+             }
+             return screen
+         }
+-        return NSScreen.screens.first { $0.safeAreaInsets.top > 0 } ?? NSScreen.main
++        return NSScreen.screens.first { forScreen($0).isPhysicalNotch } ?? NSScreen.main
+     }
+ }
+ 
+diff --git a/glance/NotchOverlay/NotchOverlayController.swift b/glance/NotchOverlay/NotchOverlayController.swift
+index d3d40da..e6f92a7 100644
+--- a/glance/NotchOverlay/NotchOverlayController.swift
++++ b/glance/NotchOverlay/NotchOverlayController.swift
+@@ -124,7 +124,7 @@ final class NotchOverlayController {
+         isArmed = true
+         isPlacesNoticeArmed = false
+         self.onActivate = onActivate
+-        geometry = windowController.currentGeometry
++        geometry = windowController.prepareForPresentation()
+         phase = .closed
+         content = .scan(.idle)
+         isPillDocked = false
+@@ -265,7 +265,7 @@ final class NotchOverlayController {
+         onActivate = onRetry
+         resolveTask?.cancel(); resolveTask = nil
+         scanTimeoutTask?.cancel(); scanTimeoutTask = nil
+-        geometry = windowController.currentGeometry
++        geometry = windowController.prepareForPresentation()
+         activeUnlockStyle = styleOverride ?? GlanceSettings.shared.effectiveUnlockAnimationStyle
+         primeWindowIfNeeded { [weak self] in
+             guard let self else { return }
+@@ -285,7 +285,7 @@ final class NotchOverlayController {
+         onActivate = nil
+         resolveTask?.cancel(); resolveTask = nil
+         scanTimeoutTask?.cancel(); scanTimeoutTask = nil
+-        geometry = windowController.currentGeometry
++        geometry = windowController.prepareForPresentation(onboarding: true)
+         primeWindowIfNeeded { [weak self] in
+             guard let self else { return }
+             content = .onboarding(controller)
+diff --git a/glance/NotchOverlay/NotchWindowController.swift b/glance/NotchOverlay/NotchWindowController.swift
+index 8134db9..127782f 100644
+--- a/glance/NotchOverlay/NotchWindowController.swift
++++ b/glance/NotchOverlay/NotchWindowController.swift
+@@ -13,6 +13,7 @@ import AppKit
+ final class NotchWindowController {
+     private var window: NotchWindow?
+     private var isSkyLightDelegated = false
++    private var isShowingOnboarding = false
+ 
+     /// What the overlay controller asked for via `setInteractive(_:)`.
+     private var wantsInteractive = false
+@@ -99,8 +100,17 @@ final class NotchWindowController {
+         updateMousePassthrough()
+     }
+ 
++    private var targetScreen: NSScreen? {
++        isShowingOnboarding ? NotchGeometry.onboardingScreen() : NotchGeometry.preferredScreen()
++    }
++
++    func prepareForPresentation(onboarding: Bool = false) -> NotchGeometry {
++        isShowingOnboarding = onboarding
++        return currentGeometry
++    }
++
+     var currentGeometry: NotchGeometry {
+-        NotchGeometry.preferredScreen().map(NotchGeometry.forScreen) ?? NotchGeometry.forMainScreen()
++        targetScreen.map(NotchGeometry.forScreen) ?? NotchGeometry.forMainScreen()
+     }
+ 
+     // MARK: - Click-through outside the visible panel
+@@ -169,7 +179,7 @@ final class NotchWindowController {
+     }
+ 
+     private func reposition(_ window: NotchWindow) {
+-        guard let screen = NotchGeometry.preferredScreen() else { return }
++        guard let screen = targetScreen else { return }
+         let screenFrame = screen.frame
+         let size = window.frame.size
+         window.setFrameOrigin(NSPoint(
+diff --git a/glance/Onboarding/IntroSweepWindowController.swift b/glance/Onboarding/IntroSweepWindowController.swift
+index ce656cd..771f22c 100644
+--- a/glance/Onboarding/IntroSweepWindowController.swift
++++ b/glance/Onboarding/IntroSweepWindowController.swift
+@@ -21,7 +21,7 @@ final class IntroSweepWindowController {
+         dismissTask = nil
+         tearDownWindow()
+ 
+-        guard let screen = NotchGeometry.preferredScreen() else { return }
++        guard let screen = NotchGeometry.onboardingScreen() else { return }
+ 
+         let hostingView = NSHostingView(rootView: IntroNotchSweep())
+         hostingView.sizingOptions = []
+diff --git a/glance/Onboarding/OnboardingController.swift b/glance/Onboarding/OnboardingController.swift
+index 8e78b0e..82c3e2c 100644
+--- a/glance/Onboarding/OnboardingController.swift
++++ b/glance/Onboarding/OnboardingController.swift
+@@ -324,7 +324,7 @@ final class OnboardingController {
+     /// Read fresh off the preferred screen each time rather than cached, so it stays
+     /// correct across a display change mid-flow.
+     private var currentPanelStyle: NotchPanelStyle {
+-        NotchGeometry.preferredScreen().map(NotchGeometry.forScreen)?.style ?? .notch
++        NotchGeometry.onboardingScreen().map(NotchGeometry.forScreen)?.style ?? .pill
+     }
+ 
+     var panelSize: CGSize { OnboardingMetrics.panelSize(for: step, style: currentPanelStyle) }
+diff --git a/glance/Onboarding/OnboardingStepViews.swift b/glance/Onboarding/OnboardingStepViews.swift
+index a523a77..a84e740 100644
+--- a/glance/Onboarding/OnboardingStepViews.swift
++++ b/glance/Onboarding/OnboardingStepViews.swift
+@@ -739,6 +739,7 @@ struct AnimationStyleStepView: View {
+ struct TriggersStepView: View {
+     let controller: OnboardingController
+     @Bindable private var settings = GlanceSettings.shared
++    @Environment(\.notchPanelStyle) private var panelStyle
+ 
+     var body: some View {
+         VStack(alignment: .leading, spacing: 8) {
+@@ -747,7 +748,9 @@ struct TriggersStepView: View {
+                 .foregroundStyle(GlanceTheme.textPrimary)
+                 .padding(.leading, 4)
+ 
+-            Text("Select multiple options to trigger Glance.")
++            Text(panelStyle == .pill
++                 ? "Choose one or more. “On lock” scans immediately."
++                 : "Select multiple options to trigger Glance.")
+                 .font(GlanceTheme.Font.passwordCaption)
+                 .foregroundStyle(GlanceTheme.textSecondary)
+                 .fixedSize(horizontal: false, vertical: true)
+diff --git a/glance/POCController.swift b/glance/POCController.swift
+index 380a6ed..c7eb28c 100644
+--- a/glance/POCController.swift
++++ b/glance/POCController.swift
+@@ -111,7 +111,7 @@ final class POCController {
+             return false
+         }
+         guard SecureCredentialManager.isSessionUnlocked else {
+-            statusMessage = "Session locked — authenticate with Touch ID first."
++            statusMessage = "Session locked — authenticate with \(SecureCredentialManager.authenticationMethodLabel) first."
+             return false
+         }
+         guard !isInjecting else {
+diff --git a/glance/SecureCredentialManager.swift b/glance/SecureCredentialManager.swift
+index 39b1ec0..3293497 100644
+--- a/glance/SecureCredentialManager.swift
++++ b/glance/SecureCredentialManager.swift
+@@ -2,9 +2,8 @@
+ //  SecureCredentialManager.swift
+ //  glance
+ //
+-//  Two-tier storage on KeychainManager: a Touch-ID-gated session key (unwrapped once per launch) wraps an ungated encrypted
+-//  password blob, safe to read anytime — including the lock screen, where no app UI exists to host a Touch ID prompt.
+-//  Touch ID authorizes the session; nothing yet authorizes each individual unlock beyond that (face recognition will).
++//  Two-tier storage on KeychainManager: a user-presence-gated session key wraps an encrypted password blob,
++//  readable even on the lock screen, where no app UI exists to host a system authentication prompt.
+ //
+ 
+ import Foundation
+@@ -23,7 +22,7 @@ enum SecureCredentialError: LocalizedError {
+         case .emptyPassword:
+             return "Password cannot be empty."
+         case .sessionLocked:
+-            return "Session is locked. Authenticate with Touch ID before storing or using the password."
++            return "Session is locked. Authenticate with \(SecureCredentialManager.authenticationMethodLabel) before storing or using the password."
+         case .encryptionFailed:
+             return "Encryption failed."
+         case .decryptionFailed:
+@@ -117,17 +116,19 @@ enum SecureCredentialManager {
+         KeychainManager.exists(account: passwordBlobAccount)
+     }
+ 
+-    /// Prompts Touch ID (or the Mac password) exactly once, then unwraps the session key — creating it Touch-ID-gated on first
+-    /// run. Must succeed before `savePassword`/`readPassword`.
++    nonisolated static var authenticationMethodLabel: String {
++        guard let biometry = LAEnvironment.currentUser.state.biometry,
++              biometry.biometryType == .touchID, biometry.isUsable else { return "your Mac password" }
++        return "Touch ID"
++    }
++
++    /// macOS offers the Mac password when Touch ID is unavailable. Reuse the authenticated context for the session key.
+     nonisolated static func unlockSession(reason: String) async throws {
+         if cachedKey() != nil { return }
+ 
+         let context = LAContext()
+-        do {
+-            _ = try await context.evaluatePolicy(.deviceOwnerAuthentication, localizedReason: reason)
+-        } catch {
+-            throw KeychainError.authenticationFailed
+-        }
++        let authenticated = try? await context.evaluatePolicy(.deviceOwnerAuthentication, localizedReason: reason)
++        guard authenticated == true else { throw KeychainError.authenticationFailed }
+ 
+         // With an already-authenticated context this read can't prompt or be cancelled, so `itemNotFound` genuinely means
+         // there is no key — unlike an interactive lookup, where a cancelled prompt also reported `errSecItemNotFound`.
+@@ -171,7 +172,7 @@ enum SecureCredentialManager {
+     /// that data again, so the only way forward is clearing it.
+     ///
+     /// Recorded by the unlock rather than queried, deliberately: any lookup of the user-presence session key outside an
+-    /// authenticated context — even an attributes-only existence check — raises its own Touch ID prompt. Only the unlock's
++    /// authenticated context — even an attributes-only existence check — raises its own system prompt. Only the unlock's
+     /// already-authenticated read can tell "missing" apart without one.
+     nonisolated static var isSessionKeyMissing: Bool {
+         sessionLock.lock(); defer { sessionLock.unlock() }
+@@ -185,7 +186,7 @@ enum SecureCredentialManager {
+         _sessionKeyMissing = missing
+     }
+ 
+-    /// Clears the cached session key. Next save/read requires Touch ID again.
++    /// Clears the cached session key. Next save/read requires authentication again.
+     nonisolated static func lockSession() {
+         setCachedKey(nil)
+     }
+@@ -198,7 +199,7 @@ enum SecureCredentialManager {
+         try KeychainManager.save(account: passwordBlobAccount, data: combined)
+     }
+ 
+-    /// No separate Touch ID prompt — only the session key was gated, at unlock time. Caller MUST zero the returned bytes via
++    /// No separate system prompt — only the session key was gated, at unlock time. Caller MUST zero the returned bytes via
+     /// `.resetBytes(in:)` after use. Blocking; call from a background task.
+     nonisolated static func readPassword() throws -> Data {
+         guard cachedKey() != nil else { throw SecureCredentialError.sessionLocked }
+diff --git a/glance/SecureFaceStore.swift b/glance/SecureFaceStore.swift
+index 17b8b12..f2e5dbd 100644
+--- a/glance/SecureFaceStore.swift
++++ b/glance/SecureFaceStore.swift
+@@ -14,7 +14,7 @@ enum SecureFaceStoreError: LocalizedError {
+     var errorDescription: String? {
+         switch self {
+         case .sessionLocked:
+-            return "Session is locked. Authenticate with Touch ID to access enrolled faces."
++            return "Session is locked. Authenticate with \(SecureCredentialManager.authenticationMethodLabel) to access enrolled faces."
+         }
+     }
+ }
+diff --git a/glance/SessionAutoLocker.swift b/glance/SessionAutoLocker.swift
+index 003fcf4..69bee87 100644
+--- a/glance/SessionAutoLocker.swift
++++ b/glance/SessionAutoLocker.swift
+@@ -68,7 +68,7 @@ final class SessionAutoLocker {
+             guard granted else { return }
+             let content = UNMutableNotificationContent()
+             content.title = "Glance turned off"
+-            content.body = "It locked after being idle. Click to turn it back on with Touch ID."
++            content.body = "It locked after being idle. Click to turn it back on with \(SecureCredentialManager.authenticationMethodLabel)."
+             center.add(UNNotificationRequest(identifier: noticeIdentifier, content: content, trigger: nil))
+         }
+     }
+diff --git a/glance/Settings/Pages/GeneralSettingsPage.swift b/glance/Settings/Pages/GeneralSettingsPage.swift
+index c8ada3e..c583fef 100644
+--- a/glance/Settings/Pages/GeneralSettingsPage.swift
++++ b/glance/Settings/Pages/GeneralSettingsPage.swift
+@@ -3,6 +3,7 @@
+ //  glance
+ //
+ 
++import AppKit
+ import OSLog
+ import SwiftUI
+ 
+@@ -160,7 +161,7 @@ struct GeneralSettingsPage: View {
+             VStack(alignment: .leading, spacing: 8) {
+                 SettingsSectionTitle(text: "Behaviour")
+                 SettingsGroup {
+-                    SettingsRowContent(title: "Retry on notch hover") {
++                    SettingsRowContent(title: hoverRetryTitle) {
+                         GlanceToggle(isOn: $settings.retryOnHover)
+                     }
+                     SettingsGroupDivider()
+@@ -237,6 +238,14 @@ struct GeneralSettingsPage: View {
+         NSWorkspace.shared.open(url)
+     }
+ 
++    private var hoverRetryTitle: String {
++        let usesNotch = screens.contains { screen in
++            if let pin = settings.preferredDisplayID, !screen.matches(storedDisplayID: pin) { return false }
++            return NotchGeometry.forScreen(screen).isPhysicalNotch
++        }
++        return usesNotch ? "Retry on notch hover" : "Retry on hover"
++    }
++
+     private func displayPicker() -> some View {
+         SettingsRowContent(title: "Display on") {
+             SettingsMenuPickerPill(label: displayLabel) {
+diff --git a/glance/Settings/Pages/PasswordSettingsPage.swift b/glance/Settings/Pages/PasswordSettingsPage.swift
+index 2f8eb81..b9f3ef0 100644
+--- a/glance/Settings/Pages/PasswordSettingsPage.swift
++++ b/glance/Settings/Pages/PasswordSettingsPage.swift
+@@ -102,6 +102,7 @@ struct PasswordSettingsPage: View {
+                     ),
+                     stopCount: AutoLockInterval.allCases.count
+                 )
++                .help("Glance counts time since you turned it on or it last read your saved password. Sleep counts; keyboard and mouse use don’t reset the timer.")
+ 
+                 SettingsGroupDivider()
+ 
+diff --git a/glance/Settings/Pages/PlacesSettingsPage.swift b/glance/Settings/Pages/PlacesSettingsPage.swift
+index 526924a..57bef53 100644
+--- a/glance/Settings/Pages/PlacesSettingsPage.swift
++++ b/glance/Settings/Pages/PlacesSettingsPage.swift
+@@ -167,6 +167,10 @@ struct PlacesSettingsPage: View {
+                 }
+             }
+ 
++            if isOn, placesMonitor.isAuthorized, settings.trustedNetworks.isEmpty, settings.trustedLocations.isEmpty {
++                SettingsCaption(text: "Glance is paused. Add a Wi-Fi network or your current location, or turn off Places.")
++            }
++
+             sectionHeader("Wi-Fi networks")
+             networksGroup
+ 
+diff --git a/glance/glanceApp.swift b/glance/glanceApp.swift
+index c2fae2e..2c65b8f 100644
+--- a/glance/glanceApp.swift
++++ b/glance/glanceApp.swift
+@@ -420,7 +420,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, UNUser
+         }
+ 
+         if let row = sessionMenuItem {
+-            row.title = isOn ? "Turn Off" : "Turn On with Touch ID…"
++            row.title = isOn ? "Turn Off" : "Turn On with \(SecureCredentialManager.authenticationMethodLabel)…"
+             row.image = nil
+         }
+     }
+-- 
+2.43.0
+

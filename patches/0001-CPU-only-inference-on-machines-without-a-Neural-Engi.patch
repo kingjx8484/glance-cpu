@@ -1,0 +1,319 @@
+From ae7ea07c00681f13635fa571a6c6a6759a1e43f2 Mon Sep 17 00:00:00 2001
+From: kingjx8484 <kingjx8484@users.noreply.github.com>
+Date: Fri, 1 Jan 2027 00:03:57 +0800
+Subject: [PATCH 1/2] CPU-only inference on machines without a Neural Engine
+
+---
+ CPU-FORK-NOTES.md                         | 112 ++++++++++++++++++++++
+ glance/ArcFaceEmbedder.swift              |  14 +--
+ glance/CameraManager.swift                |   7 +-
+ glance/FaceDetector.swift                 |   4 +-
+ glance/FaceEmbedder.swift                 |   3 +-
+ glance/InferenceComputePolicy.swift       |  37 +++++++
+ glance/Liveness/DeviceBezelDetector.swift |   2 +-
+ tools/compute_units_selftest.swift        |  16 ++++
+ 8 files changed, 178 insertions(+), 17 deletions(-)
+ create mode 100644 CPU-FORK-NOTES.md
+ create mode 100644 glance/InferenceComputePolicy.swift
+ create mode 100644 tools/compute_units_selftest.swift
+
+diff --git a/CPU-FORK-NOTES.md b/CPU-FORK-NOTES.md
+new file mode 100644
+index 0000000..3e38b3b
+--- /dev/null
++++ b/CPU-FORK-NOTES.md
+@@ -0,0 +1,112 @@
++# CPU fork: build and verification
++
++## Summary
++
++The target's GPU translation layer makes GPU inference unreliable.
++`glance/InferenceComputePolicy.swift` checks `MLModel.availableComputeDevices`
++for `.neuralEngine` once, regardless of CPU architecture. The fork changes
++compute selection only, not recognition thresholds, liveness decisions,
++credentials, Keychain access, or unlock logic.
++
++| Path | Neural Engine present (upstream) | No Neural Engine |
++| --- | --- | --- |
++| ArcFace | `.cpuAndNeuralEngine` | `.cpuOnly` instead of `.all` |
++| All five Vision requests | Vision chooses devices as before | Require CPU for every stage or do not submit the batch |
++| Camera frames and crops | Core Image `.priorityRequestLow` | Request `.useSoftwareRenderer` |
++
++This is a compute-selection policy, not a guarantee of zero GPU activity.
++The app does not control how macOS composites windows, UI animations, or
++camera previews. Verify actual execution on the translated GPU separately.
++
++## Build
++
++Use a Mac with Xcode 26+ and the macOS 15+ deployment target. From the
++repository root, run `open glance.xcodeproj`, let Xcode resolve Sparkle,
++select the `glance` scheme and **My Mac**, and choose a local signing team
++if needed. Build with **Cmd+B** or run with **Cmd+R**. Xcode includes the
++new policy file through the synchronized `glance/` group and compiles the
++checked-in `glance/Models/ArcFace.mlpackage`; no Python conversion is needed.
++
++For a compile-only check without configuring signing:
++
++```sh
++xcodebuild -project glance.xcodeproj -scheme glance -configuration Debug \
++  -destination 'platform=macOS' CODE_SIGNING_ALLOWED=NO build
++```
++
++## Core ML at runtime
++
++`glance/ArcFaceEmbedder.swift` has the app's only `MLModelConfiguration`.
++`init()` sets `configuration.computeUnits` using the shared hardware check
++and passes the configuration to `MLModel`.
++`embedding(for:)` calls `model.prediction(from:)` without an override.
++
++The pure `ArcFaceEmbedder.preferredComputeUnits(hasNeuralEngine:)` takes the
++Boolean directly so the two branches can be tested on one machine.
++
++## Run the compute-units tests
++
++There is no Xcode test target. From the repository root on macOS 15+ with
++Xcode 26+, compile the standalone test against the production sources:
++
++```sh
++xcrun swiftc -target "$(uname -m)-apple-macosx15.0" -o /tmp/compute_units_selftest \
++  glance/InferenceComputePolicy.swift glance/ArcFaceEmbedder.swift \
++  glance/FaceEmbedder.swift glance/FaceDetector.swift glance/FaceAligner.swift \
++  glance/Liveness/LandmarkGeometry.swift tools/compute_units_selftest.swift \
++  && /tmp/compute_units_selftest
++```
++
++Both cases run on either kind of Mac without a camera or model bundle. A
++mismatch exits nonzero; success prints `Both compute-units tests passed.`
++
++## Vision audit
++
++Vision can choose the GPU independently of ArcFace. All batches go through
++`InferenceComputePolicy.perform(_:with:)`. With a Neural Engine it passes
++requests straight to the original handler. Without one, it requires a main
++stage, selects a CPU from `supportedComputeStageDevices` for every reported
++stage, and checks `computeDevice(for:)` after `setComputeDevice(_:for:)`.
++It does not use the deprecated `usesCPUOnly` flag.
++
++A failed query, missing main stage, missing CPU, or failed assignment stops
++the whole batch before `handler.perform`. There is no automatic-device retry.
++Detection and feature-print errors propagate. The bezel detector keeps its
++existing error behavior: it returns `.none`, so an unsupported request means
++no bezel evidence for that frame. Verify this request succeeds on the target.
++
++All three request sites use `VNImageRequestHandler` with `options: [:]`.
++There are no `VNCoreMLRequest` or `VNCoreMLModel` uses.
++
++| Site | Finding and decision |
++| --- | --- |
++| `glance/FaceDetector.swift:39` | Apply the policy to `VNDetectFaceRectanglesRequest` before detection. |
++| `glance/FaceDetector.swift:46` | Apply it to both `VNDetectFaceCaptureQualityRequest` and `VNDetectFaceLandmarksRequest` after setting `inputFaceObservations`. They still run together. |
++| `glance/FaceEmbedder.swift:49` | Apply it to the fallback `VNGenerateImageFeaturePrintRequest`, which does not use ArcFace's model configuration. |
++| `glance/Liveness/DeviceBezelDetector.swift:41` | Submit `VNDetectRectanglesRequest` through the policy. Rectangle thresholds, observation limits, and liveness decisions are unchanged. |
++| `glance/FaceAligner.swift` | Reads existing Vision landmarks and warps or resizes with Core Graphics. No Vision request to configure. |
++| `glance/Liveness/LandmarkGeometry.swift` and `glance/Liveness/LivenessFeatures.swift` | Consume existing landmarks. The latter calls `DeviceBezelDetector`; no other liveness code creates a Vision request. Glare extraction uses Core Graphics. |
++
++## Other compute settings
++
++- `glance/CameraManager.swift:582` creates both frame and crop contexts. Low priority alone did not prevent GPU rendering. Without a Neural Engine both now request software rendering. Apple notes that `.useSoftwareRenderer` has no effect on platforms without OpenCL support, so check the renderer on the target.
++- `tools/convert_arcface.py:125` passes `compute_units=ct.ComputeUnit.ALL` to `ct.convert`. This is conversion tooling, not the app's runtime configuration. Model preparation (line 77) and the ONNX side of parity verification (line 153) use `CPUExecutionProvider`.
++
++## Remaining on-device checks
++
++1. Build and run the standalone tests above. In a signed Debug build, confirm
++   the bundled ArcFace model loads rather than silently using the fallback.
++2. On the target, inspect `hasNeuralEngine == false` and the loaded model's
++   `configuration.computeUnits == .cpuOnly`. Run face detection, alignment,
++   and embedding with the camera. Check frame and crop output for artifacts.
++3. Break at `handler.perform` in the policy. Confirm `.cpu` for every stage
++   of each request, including the bezel detector. Exercise the feature-print
++   fallback separately in a debug harness. Check that a failed device query
++   or unsupported stage never reaches the handler.
++4. Profile sustained scans in Instruments for inference GPU work, frame/crop
++   rendering, CPU load, latency, and dropped frames. Distinguish display and
++   preview rendering from inference. Confirm the bezel request returns results
++   on a known rectangle test frame, not just that the app keeps scanning.
++5. On a Neural Engine Mac, compare with upstream: `.cpuAndNeuralEngine`, no
++   Vision device overrides, the original low-priority camera contexts, and
++   comparable face detection, embeddings, and scan timing.
+diff --git a/glance/ArcFaceEmbedder.swift b/glance/ArcFaceEmbedder.swift
+index e3728b7..1eec898 100644
+--- a/glance/ArcFaceEmbedder.swift
++++ b/glance/ArcFaceEmbedder.swift
+@@ -8,6 +8,7 @@
+ import CoreML
+ import CoreGraphics
+ import CoreVideo
++import Foundation
+ 
+ enum ArcFaceEmbedderError: LocalizedError {
+     case modelNotFound
+@@ -53,7 +54,7 @@ nonisolated final class ArcFaceEmbedder: FaceEmbedder, @unchecked Sendable {
+         }
+ 
+         let configuration = MLModelConfiguration()
+-        configuration.computeUnits = Self.preferredComputeUnits
++        configuration.computeUnits = Self.preferredComputeUnits(hasNeuralEngine: InferenceComputePolicy.hasNeuralEngine)
+ 
+         do {
+             model = try MLModel(contentsOf: modelURL, configuration: configuration)
+@@ -67,15 +68,8 @@ nonisolated final class ArcFaceEmbedder: FaceEmbedder, @unchecked Sendable {
+         pixelBufferPool = pool
+     }
+ 
+-    /// Kept off the GPU where there's a Neural Engine: scans run while the notch is animating, and inference on the GPU
+-    /// competed with the window server for the same frame deadlines. Macs without one (Intel) keep `.all`, since CPU-only
+-    /// inference there would slow recognition down.
+-    private static var preferredComputeUnits: MLComputeUnits {
+-        let hasNeuralEngine = MLModel.availableComputeDevices.contains { device in
+-            if case .neuralEngine = device { return true }
+-            return false
+-        }
+-        return hasNeuralEngine ? .cpuAndNeuralEngine : .all
++    static func preferredComputeUnits(hasNeuralEngine: Bool) -> MLComputeUnits {
++        hasNeuralEngine ? .cpuAndNeuralEngine : .cpuOnly
+     }
+ 
+     /// Both names are checked in case the file was added under a different name.
+diff --git a/glance/CameraManager.swift b/glance/CameraManager.swift
+index cc1702c..8f35fb2 100644
+--- a/glance/CameraManager.swift
++++ b/glance/CameraManager.swift
+@@ -579,10 +579,11 @@ final class CameraManager: NSObject {
+     /// on this `@MainActor` class would otherwise be main-actor-isolated, which the `nonisolated renderCrop` can't touch.
+     private nonisolated static let cropRenderContext = CameraManager.makeBackgroundCIContext()
+ 
+-    /// Frame work runs while the notch is animating, so its GPU passes yield to the window server's instead of competing
+-    /// with them for the same frame deadline.
+     nonisolated static func makeBackgroundCIContext() -> CIContext {
+-        CIContext(options: [.priorityRequestLow: true])
++        if InferenceComputePolicy.hasNeuralEngine {
++            return CIContext(options: [.priorityRequestLow: true])
++        }
++        return CIContext(options: [.useSoftwareRenderer: true])
+     }
+ 
+     /// Sample-buffer callbacks arrive on `sessionQueue`, off the main actor; this delegate converts there, then hops back.
+diff --git a/glance/FaceDetector.swift b/glance/FaceDetector.swift
+index c64e8ba..7adb799 100644
+--- a/glance/FaceDetector.swift
++++ b/glance/FaceDetector.swift
+@@ -37,7 +37,7 @@ nonisolated enum FaceDetector {
+         let handler = VNImageRequestHandler(cgImage: image, options: [:])
+ 
+         let rectanglesRequest = VNDetectFaceRectanglesRequest()
+-        try handler.perform([rectanglesRequest])
++        try InferenceComputePolicy.perform([rectanglesRequest], with: handler)
+         let faceObservations = rectanglesRequest.results ?? []
+         guard !faceObservations.isEmpty else { return [] }
+ 
+@@ -47,7 +47,7 @@ nonisolated enum FaceDetector {
+         let landmarksRequest = VNDetectFaceLandmarksRequest()
+         qualityRequest.inputFaceObservations = faceObservations
+         landmarksRequest.inputFaceObservations = faceObservations
+-        try handler.perform([qualityRequest, landmarksRequest])
++        try InferenceComputePolicy.perform([qualityRequest, landmarksRequest], with: handler)
+ 
+         let qualityResults = qualityRequest.results ?? []
+         let landmarkResults = landmarksRequest.results ?? []
+diff --git a/glance/FaceEmbedder.swift b/glance/FaceEmbedder.swift
+index a2fe069..9955ece 100644
+--- a/glance/FaceEmbedder.swift
++++ b/glance/FaceEmbedder.swift
+@@ -8,6 +8,7 @@
+ 
+ import Vision
+ import CoreGraphics
++import Foundation
+ 
+ /// `nonisolated` so implementations can run on a background task despite the project's default main-actor isolation.
+ protocol FaceEmbedder: Sendable {
+@@ -47,7 +48,7 @@ struct VisionFeaturePrintEmbedder: FaceEmbedder {
+     nonisolated func embedding(for face: CGImage) throws -> [Float] {
+         let request = VNGenerateImageFeaturePrintRequest()
+         let handler = VNImageRequestHandler(cgImage: face, options: [:])
+-        try handler.perform([request])
++        try InferenceComputePolicy.perform([request], with: handler)
+ 
+         guard let observation = request.results?.first as? VNFeaturePrintObservation else {
+             throw FaceEmbedderError.noObservation
+diff --git a/glance/InferenceComputePolicy.swift b/glance/InferenceComputePolicy.swift
+new file mode 100644
+index 0000000..7a09a48
+--- /dev/null
++++ b/glance/InferenceComputePolicy.swift
+@@ -0,0 +1,37 @@
++import CoreML
++import Foundation
++import Vision
++
++nonisolated enum InferenceComputePolicy {
++    static let hasNeuralEngine = MLModel.availableComputeDevices.contains { device in
++        if case .neuralEngine = device { return true }
++        return false
++    }
++
++    static func perform(_ requests: [VNRequest], with handler: VNImageRequestHandler) throws {
++        if !hasNeuralEngine {
++            for request in requests {
++                try requireCPU(for: request)
++            }
++        }
++        try handler.perform(requests)
++    }
++
++    private static func requireCPU(for request: VNRequest) throws {
++        let stages = try request.supportedComputeStageDevices
++        guard stages[.main] != nil else { throw CPUUnavailable() }
++
++        for (stage, devices) in stages {
++            guard let cpu = devices.first(where: { device in
++                if case .cpu = device { return true }
++                return false
++            }) else { throw CPUUnavailable() }
++            request.setComputeDevice(cpu, for: stage)
++            guard case .cpu? = request.computeDevice(for: stage) else { throw CPUUnavailable() }
++        }
++    }
++
++    private struct CPUUnavailable: LocalizedError {
++        var errorDescription: String? { "Vision could not assign a CPU to every compute stage." }
++    }
++}
+diff --git a/glance/Liveness/DeviceBezelDetector.swift b/glance/Liveness/DeviceBezelDetector.swift
+index d67e2ca..ea591ea 100644
+--- a/glance/Liveness/DeviceBezelDetector.swift
++++ b/glance/Liveness/DeviceBezelDetector.swift
+@@ -40,7 +40,7 @@ nonisolated enum DeviceBezelDetector {
+     static func detect(in image: CGImage, faceBoundingBox: CGRect) -> DeviceBezelObservation {
+         let request = makeRequest()
+         let handler = VNImageRequestHandler(cgImage: image, options: [:])
+-        guard (try? handler.perform([request])) != nil,
++        guard (try? InferenceComputePolicy.perform([request], with: handler)) != nil,
+               let results = request.results, !results.isEmpty
+         else { return .none }
+ 
+diff --git a/tools/compute_units_selftest.swift b/tools/compute_units_selftest.swift
+new file mode 100644
+index 0000000..d06cf0b
+--- /dev/null
++++ b/tools/compute_units_selftest.swift
+@@ -0,0 +1,16 @@
++import CoreML
++
++@main
++struct ComputeUnitsSelfTest {
++    static func main() {
++        precondition(
++            ArcFaceEmbedder.preferredComputeUnits(hasNeuralEngine: true) == .cpuAndNeuralEngine,
++            "A Neural Engine should enable CPU and Neural Engine inference."
++        )
++        precondition(
++            ArcFaceEmbedder.preferredComputeUnits(hasNeuralEngine: false) == .cpuOnly,
++            "Without a Neural Engine, inference must be CPU-only."
++        )
++        print("Both compute-units tests passed.")
++    }
++}
+-- 
+2.43.0
+
