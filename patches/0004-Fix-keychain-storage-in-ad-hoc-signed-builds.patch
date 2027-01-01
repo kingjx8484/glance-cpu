@@ -1,0 +1,1083 @@
+From 4f80f97f19883077dd1d8ffcc3c76efb3171c485 Mon Sep 17 00:00:00 2001
+From: kingjx8484 <kingjx8484@users.noreply.github.com>
+Date: Fri, 1 Jan 2027 12:37:05 +0800
+Subject: [PATCH] Fix keychain storage in ad-hoc signed builds
+
+---
+ KEYCHAIN-FIX-NOTES.md                         | 112 ++++++++++++
+ LOCALIZATION-NOTES.md                         |   8 +-
+ README.md                                     |  44 ++++-
+ glance/GlanceDataReset.swift                  |  10 +-
+ glance/GlanceDisplayText.swift                |  16 +-
+ glance/KeychainManager.swift                  | 165 +++++++++---------
+ glance/Localizable.xcstrings                  | 122 ++++++++-----
+ glance/Onboarding/OnboardingController.swift  |   1 +
+ glance/POCController.swift                    |   7 +-
+ glance/SecureCredentialManager.swift          |  48 ++---
+ .../Settings/Pages/PasswordSettingsPage.swift |   7 +-
+ glance/Settings/SessionLockButton.swift       |   2 +-
+ glance/Settings/SettingsControls.swift        |   5 +-
+ glance/glance-adhoc.entitlements              |  10 ++
+ glance/glanceApp.swift                        |   2 +-
+ tools/adhoc_keychain_selftest.swift           |  62 +++++++
+ 16 files changed, 439 insertions(+), 182 deletions(-)
+ create mode 100644 KEYCHAIN-FIX-NOTES.md
+ create mode 100644 glance/glance-adhoc.entitlements
+ create mode 100644 tools/adhoc_keychain_selftest.swift
+
+diff --git a/KEYCHAIN-FIX-NOTES.md b/KEYCHAIN-FIX-NOTES.md
+new file mode 100644
+index 0000000..64bf2eb
+--- /dev/null
++++ b/KEYCHAIN-FIX-NOTES.md
+@@ -0,0 +1,112 @@
++# Glance Keychain fix for ad-hoc CI builds
++
++**Rebuild with `GLANCE_ADHOC_KEYCHAIN`, then sign the app with
++`glance/glance-adhoc.entitlements`.** Re-signing an old binary alone does not
++change how it stores the session key. Prefer normal provisioned signing when
++available.
++
++## Why onboarding failed
++
++Glance saves a 256-bit session key and an AES-GCM encrypted password, not the
++plaintext password. The original session key used `SecAccessControl` with
++`.userPresence`. On macOS this requires the data protection Keychain and an
++authorized access group. CI built with `CODE_SIGNING_ALLOWED=NO`, then used
++`codesign --force --deep --sign -` without entitlements. The missing Keychain
++authorization explains `errSecMissingEntitlement` (`-34018`) during setup. It
++does not indicate a wrong password or establish a Touch ID hardware failure.
++
++`$(AppIdentifierPrefix)` in `glance/glance.entitlements` is an Xcode build
++variable, not something `codesign` expands. A literal group would still need
++authorization from a provisioning profile. Keep that template for Xcode; do
++not embed it in an ad-hoc signature. See Apple TN3125 (provisioning profiles)
++and TN3137 (macOS Keychain implementations).
++
++## CI change
++
++The workflow is external to this checkout. In the macOS job, add the Swift
++condition to the build and append an **outer-app-only** signing pass after the
++existing nested-code pass. Run from the repository root, before packaging:
++
++```sh
++set -e
++xcodebuild -project glance.xcodeproj -scheme glance -configuration Release \
++  -destination 'platform=macOS' -derivedDataPath "$PWD/build" \
++  CODE_SIGNING_ALLOWED=NO \
++  SWIFT_ACTIVE_COMPILATION_CONDITIONS='$(inherited) GLANCE_ADHOC_KEYCHAIN' build
++APP="$PWD/build/Build/Products/Release/glance.app"
++codesign --force --deep --sign - "$APP"
++codesign --force --sign - --entitlements glance/glance-adhoc.entitlements "$APP"
++codesign --verify --deep --strict --verbose=2 "$APP"
++codesign -d --entitlements - --xml "$APP"
++```
++
++If CI already signs nested code individually from the inside out, keep that
++instead of the first `--deep` pass. Never use `--deep` on the entitlements
++pass or re-sign the app afterwards. Inspect the final signature: camera and
++location should be enabled, with no `keychain-access-groups` or unexpanded
++variables. Those two permissions do not grant Keychain access; the build flag
++selects the compatible store.
++
++## Storage and fallback policy
++
++- **Provisioned (default):** `sessionKey` uses the data protection Keychain,
++  `WhenUnlockedThisDeviceOnly`, and `.userPresence`. The encrypted password
++  retains its original macOS Keychain routing for compatibility.
++- **Ad hoc (opt-in):** Both accounts use the file-based Keychain under
++  `com.jonathan.glance.adhoc`. `SecAccessCreate` starts the session key's
++  restricted access list with no trusted apps. Expect a separate Keychain
++  prompt after Mac authentication. Choose **Allow**, not **Always Allow**,
++  which can persist trust. The encrypted blob uses the default app access
++  list. These legacy controls do not provide team isolation or the
++  `ThisDeviceOnly` guarantee. A rebuilt app may prompt again.
++- **No automatic downgrade:** Both modes retain device-owner authentication
++  before opening a new session. A failed add never retries the session key
++  without access control. `WhenUnlockedThisDeviceOnly` alone would remove
++  the user-presence check without fixing an unauthorized group. It does not
++  apply to the file-based store.
++
++`KeychainManager` uses the same class, service, account and store selection
++for add, read, existence, update and delete. No query sets `kSecAttrAccessGroup`.
++Data protection adds use the default group; searches can see authorized groups
++only. The service name is not a group. Only `encryptedPassword` can be updated.
++A duplicate key is not replaced, a failed existence check blocks key creation,
++and removing an already absent item succeeds.
++
++Switching builds does not migrate keys. If encrypted data is visible but its
++key is not, try the original build and Mac before clearing anything. This build
++cannot remove items in unauthorized groups and does not delete other services.
++The encrypted face file is shared across signing modes.
++
++## On-device verification
++
++Use a disposable macOS account on the target without Touch ID or a Secure
++Enclave. Keep manual password login available. Do not log passwords or keys.
++
++- [ ] Verify the packaged app's signature as above. Grant Camera and
++      Accessibility access. Optionally run the disposable-item smoke test in
++      the README's **Ad-hoc CI builds** section.
++- [ ] **Save:** Enroll one face, enter the test account's password and approve
++      the Mac and Keychain prompts. Setup should finish without `-34018`.
++- [ ] **Quit and relaunch:** Fully quit Glance, then open the same build.
++      Cancel Mac authentication and deny Keychain access on separate attempts.
++      Both must leave Glance off. Retry and authorize; the saved password and
++      enrollment should remain available without setting them up again.
++- [ ] **Lock and unlock:** With Glance on, lock the Mac and trigger a scan
++      using the configured trigger. The enrolled face should unlock the Mac
++      without a Keychain dialog at the lock screen.
++- [ ] **Wrong face:** Lock again with the enrolled person out of frame. Have
++      a consenting, unenrolled person trigger a scan. Confirm that scanning
++      occurs, no password is entered and the Mac stays locked.
++- [ ] **Update and remove:** Re-save the password, relaunch and repeat the
++      positive test. Remove the test credentials and confirm both items are
++      gone. Check English and Simplified Chinese errors for readable text
++      without raw status codes. Test a provisioned build separately.
++
++## Review status
++
++Linux-only review: both XML plists parsed with Python `plistlib`. The Swift
++changes were reviewed manually, including both conditional branches and their
++callers. Session-key validation and error handling changed; device-owner
++authentication, face recognition, thresholds, liveness and lock-screen unlock
++decisions did not. Xcode compilation, signing, prompts and the checklist above
++still require a Mac.
+diff --git a/LOCALIZATION-NOTES.md b/LOCALIZATION-NOTES.md
+index cb8592c..b4132ee 100644
+--- a/LOCALIZATION-NOTES.md
++++ b/LOCALIZATION-NOTES.md
+@@ -1,10 +1,10 @@
+ # Glance localization
+ 
+-English (`en`) is the source language. Simplified Chinese (`zh-Hans`) has a nonempty translation for **412 of 412 catalog entries**. Counts are unique keys per catalog, not the number of times a label appears.
++English (`en`) is the source language. Simplified Chinese (`zh-Hans`) has a nonempty translation for **415 of 415 catalog entries**. Counts are unique keys per catalog, not the number of times a label appears.
+ 
+ | Catalog | zh-Hans | Contents |
+ | --- | ---: | --- |
+-| `glance/Localizable.xcstrings` | 409/409 | Onboarding, settings, Face Lab, menu bar, notch accessibility labels, notifications, prompts, and user-visible errors |
++| `glance/Localizable.xcstrings` | 412/412 | Onboarding, settings, Face Lab, menu bar, notch accessibility labels, notifications, prompts, and user-visible errors |
+ | `glance/InfoPlist.xcstrings` | 3/3 | Camera and both location usage descriptions |
+ 
+ Brand and model names and language-neutral formats can be identical in both languages. User-entered names, network and device names, identifiers, and diagnostic logs are not translated. macOS and Sparkle supply their own interface text.
+@@ -13,7 +13,7 @@ Brand and model names and language-neutral formats can be identical in both lang
+ 
+ SwiftUI looks up literal labels such as `Text("Permissions")` in `Localizable`. For AppKit, custom controls accepting `String`, and interpolated messages, the app uses `String(localized:)` before passing the text to the UI. `GlanceDisplayText.swift` handles authentication labels and error presentation without changing credential storage or unlock decisions.
+ 
+-Of the 409 UI keys, 373 come from literal or interpolated strings and 36 are marked `manual` for runtime lookups such as `NSLocalizedString` on a stored pose label. Only the displayed label is translated, not the stored value.
++Of the 412 UI keys, 372 come from literal or interpolated strings and 40 are marked `manual` for runtime lookups such as `NSLocalizedString` on a stored pose label. Only the displayed label is translated, not the stored value.
+ 
+ Both catalogs are explicit resources of the `glance` target. The synchronized `glance` folder excludes them from automatic membership so Xcode processes each once. `InfoPlist.xcstrings` produces the localized `InfoPlist.strings` resources; do not add a second copy under `zh-Hans.lproj`.
+ 
+@@ -35,6 +35,6 @@ python3 -m json.tool glance/InfoPlist.xcstrings >/dev/null
+ git diff --check
+ ```
+ 
+-JSON parsing alone does not reject duplicate keys. The initial review also checked for duplicates at every level, verified nonempty `zh-Hans` values with state `translated`, and compared the ordered format tokens in all 52 formatted entries. Update the counts above when adding or removing keys.
++JSON parsing alone does not reject duplicate keys. Also check for duplicates at every level, verify nonempty `zh-Hans` values with state `translated`, and compare the ordered format tokens in all 52 formatted entries. Update the counts above when adding or removing keys.
+ 
+ On macOS, build and run the `glance` scheme in English and Simplified Chinese. Check onboarding, settings, menu and VoiceOver labels, and permission prompts. Verify long names and formatted values in the compact notch and menu layouts. The Linux review did not include an Xcode build or visual testing.
+diff --git a/README.md b/README.md
+index bc0dba4..04a36ba 100644
+--- a/README.md
++++ b/README.md
+@@ -107,7 +107,7 @@ Embeddings are stored locally and encrypted with **AES-GCM**.
+ 
+ ### Credentials
+ 
+-Your Mac password is stored as encrypted data and is never written to disk in plaintext. The encryption key is a **256-bit AES key stored in the macOS Keychain**, protected by `userPresence` — requiring Touch ID or your device password.
++Your Mac password is stored as encrypted data and is never written to disk in plaintext. The encryption key is a **256-bit AES key stored in the macOS Keychain**. Provisioned builds protect it with `userPresence` — requiring Touch ID or your device password. [Ad-hoc CI builds](#ad-hoc-ci-builds) use a different Keychain access policy.
+ 
+ The key is only held in memory while an authorized Glance session is active.
+ 
+@@ -163,7 +163,7 @@ Yes. It runs on Apple Silicon and Intel Macs with macOS 15 Sequoia or later. On
+ No. Mac webcams can't capture depth, so Glance can't match Face ID's security. It blocks printed photos and photos on a phone screen with reasonable confidence, but not reliably a video of you. Treat it as a convenience feature.
+ 
+ **Does Glance upload my face or password?**
+-No. Face recognition runs on-device with Vision and Core ML. Camera images are never stored, face embeddings are encrypted with AES-GCM, and your password is encrypted with a key protected by macOS Keychain user presence (Touch ID or your Mac password).
++No. Face recognition runs on-device with Vision and Core ML. Camera images are never stored, face embeddings are encrypted with AES-GCM, and your password is encrypted with a key stored in the macOS Keychain. See [Credentials](#credentials) for the access policy.
+ 
+ More answers at [tryglance.app/faq](https://tryglance.app/faq).
+ 
+@@ -190,6 +190,46 @@ More answers at [tryglance.app/faq](https://tryglance.app/faq).
+ 3. Run the project:
+    - Click `run` or press `Cmd + R`.
+ 
++### Ad-hoc CI builds
++
++See [Keychain fix notes](KEYCHAIN-FIX-NOTES.md) for the cause of `-34018`, the security trade-offs and the on-device verification checklist.
++
++Prefer Xcode signing with a team and provisioning profile. `keychain-access-groups` is restricted on macOS (Apple TN3125 and TN3137). `codesign --sign -` cannot authorize a group, even a literal `com.jonathan.glance`. Keep `$(AppIdentifierPrefix)` in `glance/glance.entitlements` for Xcode to expand. Do **not** pass that template directly to `codesign`.
++
++For local testing without a profile, **rebuild** with the explicit Swift condition below. Signing alone cannot switch Keychain implementations. From the repo root, keep the existing nested signing pass, then sign only the outer app with the camera and location entitlements. Do not use `--deep` on the entitlements pass or re-sign the app afterwards.
++
++```sh
++set -e
++xcodebuild -project glance.xcodeproj -scheme glance -configuration Release \
++  -destination 'platform=macOS' -derivedDataPath "$PWD/build" \
++  CODE_SIGNING_ALLOWED=NO \
++  SWIFT_ACTIVE_COMPILATION_CONDITIONS='$(inherited) GLANCE_ADHOC_KEYCHAIN' build
++APP="$PWD/build/Build/Products/Release/glance.app"
++codesign --force --deep --sign - "$APP"
++codesign --force --sign - --entitlements glance/glance-adhoc.entitlements "$APP"
++codesign --verify --deep --strict --verbose=2 "$APP"
++codesign -d --entitlements - --xml "$APP"
++```
++
++The ad-hoc signature should have **no** Keychain group or unresolved variables. The build flag, not the camera/location entitlements, avoids `errSecMissingEntitlement` (`-34018`). There is no automatic downgrade when a provisioned build encounters an error.
++
++- **Ad hoc:** All operations target the file-based Keychain under service `com.jonathan.glance.adhoc`. The session key starts with an empty trusted-app list (`SecAccessCreate`), so expect a separate Keychain prompt after Mac authentication. Choose **Allow**, not **Always Allow**: the latter can grant ongoing Keychain access. Glance still requires LocalAuthentication to start a session. The encrypted password uses the default app ACL. These legacy ACLs do not provide `ThisDeviceOnly` or team isolation; rebuilding can cause new prompts.
++- **Provisioned:** The session key explicitly targets the data protection Keychain with `WhenUnlockedThisDeviceOnly` and `.userPresence`. The encrypted password keeps its existing routing: macOS can store it in the file-based Keychain, so its queries must not be limited to the data protection Keychain. No query sets `kSecAttrAccessGroup`: data protection adds use the first authorized group, and lookups, updates and deletes can match any authorized group. The service name is not an access group.
++- **Both:** `KeychainManager.save` contains the only `SecItemAdd`. All operations use the same class, service and account for each item. Only `encryptedPassword` is updated or checked by `exists` in the app; `sessionKey` is create-only. A failed lookup blocks key creation. Glance never retries a failed add without the session key's access control.
++
++**Earlier installs:** Switching signing modes does not migrate keys or re-encrypt face data. This build cannot access items in an unauthorized group and deliberately leaves other services alone. Use the original build and Mac to access or remove those items before switching. Do not clear shared face data if you need to recover it. Use a separate macOS test account for experiments.
++
++To check the ad-hoc path in a logged-in macOS session with disposable items:
++
++```sh
++TEST_DIR=$(mktemp -d)
++xcrun swiftc -target "$(uname -m)-apple-macosx15.0" -D GLANCE_ADHOC_KEYCHAIN -o "$TEST_DIR/keychain-test" \
++  glance/KeychainManager.swift tools/adhoc_keychain_selftest.swift && \
++  codesign --force --sign - "$TEST_DIR/keychain-test" && "$TEST_DIR/keychain-test"
++```
++
++Also test the actual app on the target Mac: save during onboarding, quit and relaunch, deny each prompt separately (no session should open), then authorize and verify readback. Change the password and clear the test data; confirm both items disappear. Repeat with a provisioned build to check `.userPresence` separately.
++
+ ## Contributing
+ 
+ Not currently accepting PRs. Feel free to fork this project.
+diff --git a/glance/GlanceDataReset.swift b/glance/GlanceDataReset.swift
+index 21ba887..c6629fe 100644
+--- a/glance/GlanceDataReset.swift
++++ b/glance/GlanceDataReset.swift
+@@ -12,11 +12,13 @@ enum GlanceDataReset {
+     /// Relaunching rather than resetting in place: settings, the coordinator, Places, the status item and the updater all
+     /// read their state once at launch, so a new process is the only way to be sure nothing keeps an old value around.
+     static func clearAllDataAndRelaunch() {
+-        // Faces first — same order as removing the password, which drops the session key the store is encrypted under.
++        do {
++            try SecureCredentialManager.deletePassword()
++        } catch {
++            GlanceDisplayText.presentCredentialError(error)
++            return
++        }
+         FaceEnrollmentStore.shared.deleteAll()
+-        // Ignored on failure: the domain wipe below still sends the relaunch into onboarding, which saves a new password
+-        // over whatever is left.
+-        try? SecureCredentialManager.deletePassword()
+ 
+         // The whole defaults domain, not just `GlanceSettings`' keys — onboarding progress and Sparkle's own preferences
+         // (e.g. "Automatically check for updates") go too.
+diff --git a/glance/GlanceDisplayText.swift b/glance/GlanceDisplayText.swift
+index 3176832..de4026a 100644
+--- a/glance/GlanceDisplayText.swift
++++ b/glance/GlanceDisplayText.swift
+@@ -1,5 +1,5 @@
++import AppKit
+ import Foundation
+-import Security
+ 
+ nonisolated enum GlanceDisplayText {
+     static var authenticationMethod: String {
+@@ -12,16 +12,18 @@ nonisolated enum GlanceDisplayText {
+             return String(localized: "Session is locked. Authenticate with \(authenticationMethod) before storing or using the password.")
+         case SecureFaceStoreError.sessionLocked:
+             return String(localized: "Session is locked. Authenticate with \(authenticationMethod) to access enrolled faces.")
+-        case KeychainError.accessControlFailed(let detail):
+-            let message = detail == "unknown" ? String(localized: "unknown") : detail
+-            return String(localized: "Couldn't create Keychain access control: \(message)")
+-        case KeychainError.osStatus(let status):
+-            let message = SecCopyErrorMessageString(status, nil) as String? ?? "OSStatus \(status)"
+-            return String(localized: "Keychain error: \(message)")
+         case is SecureCredentialError, is KeychainError:
+             return NSLocalizedString(error.localizedDescription, comment: "")
+         default:
+             return error.localizedDescription
+         }
+     }
++
++    @MainActor static func presentCredentialError(_ error: Error) {
++        if case KeychainError.authenticationFailed = error { return }
++        let alert = NSAlert()
++        alert.messageText = String(localized: "Glance")
++        alert.informativeText = message(for: error)
++        alert.runModal()
++    }
+ }
+diff --git a/glance/KeychainManager.swift b/glance/KeychainManager.swift
+index 0693e0d..229b75e 100644
+--- a/glance/KeychainManager.swift
++++ b/glance/KeychainManager.swift
+@@ -2,7 +2,7 @@
+ //  KeychainManager.swift
+ //  glance
+ //
+-//  Thin, password-agnostic wrapper around Keychain Services — save/read/delete/exists by account, plus a Touch-ID access control helper.
++//  Thin, password-agnostic wrapper around Keychain Services.
+ //
+ 
+ import Foundation
+@@ -12,7 +12,7 @@ import LocalAuthentication
+ enum KeychainError: LocalizedError {
+     case itemNotFound
+     case unexpectedData
+-    case accessControlFailed(String)
++    case accessControlFailed
+     case authenticationFailed
+     case osStatus(OSStatus)
+ 
+@@ -22,46 +22,71 @@ enum KeychainError: LocalizedError {
+             return "Keychain item not found."
+         case .unexpectedData:
+             return "Keychain item had an unexpected format."
+-        case .accessControlFailed(let msg):
+-            return "Couldn't create Keychain access control: \(msg)"
+-        case .authenticationFailed:
++        case .accessControlFailed:
++            return "Glance couldn't protect the session key. Try again."
++        case .authenticationFailed, .osStatus(errSecUserCanceled), .osStatus(errSecAuthFailed):
+             return "Authentication was cancelled or failed."
+-        case .osStatus(let status):
+-            let message = SecCopyErrorMessageString(status, nil) as String? ?? "OSStatus \(status)"
+-            return "Keychain error: \(message)"
++        case .osStatus(errSecMissingEntitlement):
++            return "This build lacks Keychain access. Install a correctly signed build of Glance."
++        case .osStatus(errSecDuplicateItem):
++            return "A Glance Keychain item already exists. Retry with the build that created it."
++        case .osStatus:
++            return "Glance couldn't access the Keychain. Unlock your Mac and try again."
+         }
+     }
+ }
+ 
+ enum KeychainManager {
++    nonisolated struct Account {
++        let name: String
++        let requiresUserPresence: Bool
++    }
++
++    #if GLANCE_ADHOC_KEYCHAIN
++    nonisolated static let service = "com.jonathan.glance.adhoc"
++    #else
+     nonisolated static let service = "com.jonathan.glance"
++    #endif
+ 
+-    /// Attributes-only existence check. Only for items without access control: on a user-presence item (the session key)
+-    /// even this lookup raises a Touch ID prompt, and a cancelled prompt reports `errSecItemNotFound`.
+-    nonisolated static func exists(account: String) -> Bool {
+-        let query: [String: Any] = [
++    nonisolated private static func itemQuery(for account: Account) -> [String: Any] {
++        var query: [String: Any] = [
+             kSecClass as String: kSecClassGenericPassword,
+             kSecAttrService as String: service,
+-            kSecAttrAccount as String: account,
+-            kSecMatchLimit as String: kSecMatchLimitOne
++            kSecAttrAccount as String: account.name
+         ]
++        #if GLANCE_ADHOC_KEYCHAIN
++        query[kSecUseDataProtectionKeychain as String] = false
++        #else
++        if account.requiresUserPresence {
++            query[kSecUseDataProtectionKeychain as String] = true
++        }
++        #endif
++        return query
++    }
++
++    nonisolated static func exists(account: Account) throws -> Bool {
++        var query = itemQuery(for: account)
++        query[kSecMatchLimit as String] = kSecMatchLimitOne
+         var item: CFTypeRef?
+         let status = SecItemCopyMatching(query as CFDictionary, &item)
+-        return status != errSecItemNotFound
++        switch status {
++        case errSecSuccess: return true
++        case errSecItemNotFound: return false
++        default: throw KeychainError.osStatus(status)
++        }
+     }
+ 
+-    /// Pass an `LAContext` to authorize a read on an access-controlled item — the OS presents the prompt during this call.
+-    nonisolated static func read(account: String, context: LAContext? = nil) throws -> Data {
+-        var query: [String: Any] = [
+-            kSecClass as String: kSecClassGenericPassword,
+-            kSecAttrService as String: service,
+-            kSecAttrAccount as String: account,
+-            kSecReturnData as String: true,
+-            kSecMatchLimit as String: kSecMatchLimitOne
+-        ]
++    nonisolated static func read(account: Account, context: LAContext? = nil) throws -> Data {
++        var query = itemQuery(for: account)
++        query[kSecReturnData as String] = true
++        query[kSecMatchLimit as String] = kSecMatchLimitOne
++        #if GLANCE_ADHOC_KEYCHAIN
++        guard !account.requiresUserPresence || context != nil else { throw KeychainError.authenticationFailed }
++        #else
+         if let context {
+             query[kSecUseAuthenticationContext as String] = context
+         }
++        #endif
+         var item: CFTypeRef?
+         let status = SecItemCopyMatching(query as CFDictionary, &item)
+         switch status {
+@@ -77,82 +102,64 @@ enum KeychainManager {
+         }
+     }
+ 
+-    /// Stores an item, updating its data in place when it already exists. Updating
+-    /// avoids the delete/add gap that can race with a second submit and produce
+-    /// `errSecDuplicateItem`. Existing access-control attributes are preserved;
+-    /// this method's access-control argument applies when adding a new item.
+-    nonisolated static func save(account: String, data: Data, accessControl: SecAccessControl? = nil) throws {
+-        let itemQuery: [String: Any] = [
+-            kSecClass as String: kSecClassGenericPassword,
+-            kSecAttrService as String: service,
+-            kSecAttrAccount as String: account
+-        ]
+-
+-        let updateStatus = SecItemUpdate(
+-            itemQuery as CFDictionary,
+-            [kSecValueData as String: data] as CFDictionary
+-        )
+-        switch updateStatus {
+-        case errSecSuccess:
+-            return
+-        case errSecItemNotFound:
+-            break // Add below.
+-        default:
+-            throw KeychainError.osStatus(updateStatus)
++    nonisolated static func save(account: Account, data: Data) throws {
++        let query = itemQuery(for: account)
++        let changes = [kSecValueData as String: data] as CFDictionary
++        if !account.requiresUserPresence {
++            let status = SecItemUpdate(query as CFDictionary, changes)
++            if status == errSecSuccess { return }
++            guard status == errSecItemNotFound else { throw KeychainError.osStatus(status) }
+         }
+ 
+-        var addQuery: [String: Any] = [
+-            kSecClass as String: kSecClassGenericPassword,
+-            kSecAttrService as String: service,
+-            kSecAttrAccount as String: account,
+-            kSecValueData as String: data
+-        ]
+-        if let accessControl {
+-            addQuery[kSecAttrAccessControl as String] = accessControl
++        var addQuery = query
++        addQuery[kSecValueData as String] = data
++        #if GLANCE_ADHOC_KEYCHAIN
++        if account.requiresUserPresence {
++            var access: SecAccess?
++            let trustedApps: [SecTrustedApplication] = []
++            let label = String(localized: "Glance session key")
++            let status = SecAccessCreate(label as CFString, trustedApps as CFArray, &access)
++            guard status == errSecSuccess else { throw KeychainError.osStatus(status) }
++            guard let access else { throw KeychainError.accessControlFailed }
++            addQuery[kSecAttrAccess as String] = access
++        }
++        #else
++        if account.requiresUserPresence {
++            addQuery[kSecAttrAccessControl as String] = try makeUserPresenceAccessControl()
+         } else {
+             addQuery[kSecAttrAccessible as String] = kSecAttrAccessibleWhenUnlockedThisDeviceOnly
+         }
++        #endif
+ 
+-        let status = SecItemAdd(addQuery as CFDictionary, nil)
+-        if status == errSecSuccess { return }
+-        // Another save may have added the item after our update reported
+-        // not-found. Complete that competing replacement with an update instead
+-        // of surfacing an avoidable “item already exists” error.
+-        if status == errSecDuplicateItem {
+-            let retryStatus = SecItemUpdate(
+-                itemQuery as CFDictionary,
+-                [kSecValueData as String: data] as CFDictionary
+-            )
+-            guard retryStatus == errSecSuccess else { throw KeychainError.osStatus(retryStatus) }
+-            return
++        // Never retry errSecMissingEntitlement with kSecAttrAccessibleWhenUnlockedThisDeviceOnly alone.
++        // It would allow reads without user presence, cannot grant a missing access group, and does
++        // not apply to the file-based Keychain. Keep the session key protected or fail the write.
++        var status = SecItemAdd(addQuery as CFDictionary, nil)
++        if status == errSecDuplicateItem && !account.requiresUserPresence {
++            status = SecItemUpdate(query as CFDictionary, changes)
+         }
+-        throw KeychainError.osStatus(status)
++        guard status == errSecSuccess else { throw KeychainError.osStatus(status) }
+     }
+ 
+-    nonisolated static func delete(account: String) throws {
+-        let query: [String: Any] = [
+-            kSecClass as String: kSecClassGenericPassword,
+-            kSecAttrService as String: service,
+-            kSecAttrAccount as String: account
+-        ]
++    nonisolated static func delete(account: Account) throws {
++        let query = itemQuery(for: account)
+         let status = SecItemDelete(query as CFDictionary)
+         guard status == errSecSuccess || status == errSecItemNotFound else {
+             throw KeychainError.osStatus(status)
+         }
+     }
+ 
+-    /// `.userPresence` requires Touch ID or device password, with no separate no-hardware handling needed.
+-    nonisolated static func makeUserPresenceAccessControl() throws -> SecAccessControl {
+-        var accessError: Unmanaged<CFError>?
++    #if !GLANCE_ADHOC_KEYCHAIN
++    nonisolated private static func makeUserPresenceAccessControl() throws -> SecAccessControl {
+         guard let access = SecAccessControlCreateWithFlags(
+             kCFAllocatorDefault,
+             kSecAttrAccessibleWhenUnlockedThisDeviceOnly,
+             .userPresence,
+-            &accessError
++            nil
+         ) else {
+-            let msg = (accessError?.takeRetainedValue() as Error?)?.localizedDescription ?? "unknown"
+-            throw KeychainError.accessControlFailed(msg)
++            throw KeychainError.accessControlFailed
+         }
+         return access
+     }
++    #endif
+ }
+diff --git a/glance/Localizable.xcstrings b/glance/Localizable.xcstrings
+index 9c4795c..835cea7 100644
+--- a/glance/Localizable.xcstrings
++++ b/glance/Localizable.xcstrings
+@@ -213,6 +213,17 @@
+         }
+       }
+     },
++    "A Glance Keychain item already exists. Retry with the build that created it." : {
++      "extractionState" : "manual",
++      "localizations" : {
++        "zh-Hans" : {
++          "stringUnit" : {
++            "state" : "translated",
++            "value" : "钥匙串中已有 Glance 项目。请使用创建该项目的版本重试。"
++          }
++        }
++      }
++    },
+     "A device-shaped rectangle overlaps the face — a phone or tablet held up." : {
+       "localizations" : {
+         "zh-Hans" : {
+@@ -932,16 +943,6 @@
+         }
+       }
+     },
+-    "Couldn't create Keychain access control: %@" : {
+-      "localizations" : {
+-        "zh-Hans" : {
+-          "stringUnit" : {
+-            "state" : "translated",
+-            "value" : "无法创建钥匙串访问控制：%@"
+-          }
+-        }
+-      }
+-    },
+     "Couldn't find this Mac's location. Make sure Wi-Fi is on and try again." : {
+       "localizations" : {
+         "zh-Hans" : {
+@@ -1544,6 +1545,17 @@
+         }
+       }
+     },
++    "Glance can't find the key for your saved data. Try the original build or Mac before clearing data." : {
++      "extractionState" : "manual",
++      "localizations" : {
++        "zh-Hans" : {
++          "stringUnit" : {
++            "state" : "translated",
++            "value" : "Glance 找不到已存数据的密钥。清除数据前，请先尝试使用原来的版本或 Mac。"
++          }
++        }
++      }
++    },
+     "Glance can't read its data" : {
+       "localizations" : {
+         "zh-Hans" : {
+@@ -1554,6 +1566,28 @@
+         }
+       }
+     },
++    "Glance couldn't access the Keychain. Unlock your Mac and try again." : {
++      "extractionState" : "manual",
++      "localizations" : {
++        "zh-Hans" : {
++          "stringUnit" : {
++            "state" : "translated",
++            "value" : "Glance 无法访问钥匙串。请解锁 Mac 后重试。"
++          }
++        }
++      }
++    },
++    "Glance couldn't protect the session key. Try again." : {
++      "extractionState" : "manual",
++      "localizations" : {
++        "zh-Hans" : {
++          "stringUnit" : {
++            "state" : "translated",
++            "value" : "Glance 无法保护会话密钥。请重试。"
++          }
++        }
++      }
++    },
+     "Glance counts time since you turned it on or it last read your saved password. Sleep counts; keyboard and mouse use don’t reset the timer." : {
+       "localizations" : {
+         "zh-Hans" : {
+@@ -1734,23 +1768,22 @@
+         }
+       }
+     },
+-    "Glance turned off" : {
++    "Glance session key" : {
+       "localizations" : {
+         "zh-Hans" : {
+           "stringUnit" : {
+             "state" : "translated",
+-            "value" : "Glance 已关闭"
++            "value" : "Glance 会话密钥"
+           }
+         }
+       }
+     },
+-    "Glance's data was encrypted on another Mac (ex. before a migration or Time Machine restore) and can't be read here. Clear all data on the About page to set Glance up again." : {
+-      "extractionState" : "manual",
++    "Glance turned off" : {
+       "localizations" : {
+         "zh-Hans" : {
+           "stringUnit" : {
+             "state" : "translated",
+-            "value" : "Glance 的数据在另一台 Mac 上加密（例如在迁移或从时间机器恢复之前），无法在本机读取。请在“关于”页面清除所有数据，然后重新设置 Glance。"
++            "value" : "Glance 已关闭"
+           }
+         }
+       }
+@@ -1915,53 +1948,43 @@
+         }
+       }
+     },
+-    "InsightFace" : {
+-      "extractionState" : "manual",
+-      "localizations" : {
+-        "zh-Hans" : {
+-          "stringUnit" : {
+-            "state" : "translated",
+-            "value" : "InsightFace"
+-          }
+-        }
+-      }
+-    },
+-    "It locked after being idle. Click to turn it back on with %@." : {
++    "Injection failed: %@" : {
+       "localizations" : {
+         "zh-Hans" : {
+           "stringUnit" : {
+             "state" : "translated",
+-            "value" : "Glance 因闲置已锁定。点按此处，使用%@重新开启。"
++            "value" : "输入密码失败：%@"
+           }
+         }
+       }
+     },
+-    "It uses your Mac's standard webcam and is designed for convenience, not high-security authentication." : {
++    "InsightFace" : {
++      "extractionState" : "manual",
+       "localizations" : {
+         "zh-Hans" : {
+           "stringUnit" : {
+             "state" : "translated",
+-            "value" : "Glance 使用 Mac 的普通摄像头，旨在提供便利，不适用于安全要求高的身份验证。"
++            "value" : "InsightFace"
+           }
+         }
+       }
+     },
+-    "It was encrypted on another Mac, likely before a migration or Time Machine restore. Clear all data to set Glance up again." : {
++    "It locked after being idle. Click to turn it back on with %@." : {
+       "localizations" : {
+         "zh-Hans" : {
+           "stringUnit" : {
+             "state" : "translated",
+-            "value" : "这些数据在另一台 Mac 上加密，可能是在迁移或从时间机器恢复之前。请清除所有数据，然后重新设置 Glance。"
++            "value" : "Glance 因闲置已锁定。点按此处，使用%@重新开启。"
+           }
+         }
+       }
+     },
+-    "Keychain error: %@" : {
++    "It uses your Mac's standard webcam and is designed for convenience, not high-security authentication." : {
+       "localizations" : {
+         "zh-Hans" : {
+           "stringUnit" : {
+             "state" : "translated",
+-            "value" : "钥匙串错误：%@"
++            "value" : "Glance 使用 Mac 的普通摄像头，旨在提供便利，不适用于安全要求高的身份验证。"
+           }
+         }
+       }
+@@ -2959,6 +2982,16 @@
+         }
+       }
+     },
++    "Save failed: %@" : {
++      "localizations" : {
++        "zh-Hans" : {
++          "stringUnit" : {
++            "state" : "translated",
++            "value" : "保存失败：%@"
++          }
++        }
++      }
++    },
+     "Saving…" : {
+       "localizations" : {
+         "zh-Hans" : {
+@@ -3360,6 +3393,17 @@
+         }
+       }
+     },
++    "This build lacks Keychain access. Install a correctly signed build of Glance." : {
++      "extractionState" : "manual",
++      "localizations" : {
++        "zh-Hans" : {
++          "stringUnit" : {
++            "state" : "translated",
++            "value" : "此版本没有钥匙串访问权限。请安装签名正确的 Glance 版本。"
++          }
++        }
++      }
++    },
+     "Threshold" : {
+       "localizations" : {
+         "zh-Hans" : {
+@@ -4060,16 +4104,6 @@
+         }
+       }
+     },
+-    "unknown" : {
+-      "localizations" : {
+-        "zh-Hans" : {
+-          "stringUnit" : {
+-            "state" : "translated",
+-            "value" : "未知"
+-          }
+-        }
+-      }
+-    },
+     "unknown(%lld)" : {
+       "localizations" : {
+         "zh-Hans" : {
+diff --git a/glance/Onboarding/OnboardingController.swift b/glance/Onboarding/OnboardingController.swift
+index 96331e7..8460be9 100644
+--- a/glance/Onboarding/OnboardingController.swift
++++ b/glance/Onboarding/OnboardingController.swift
+@@ -287,6 +287,7 @@ final class OnboardingController {
+             }.value
+             return true
+         } catch {
++            GlanceDisplayText.presentCredentialError(error)
+             return false
+         }
+     }
+diff --git a/glance/POCController.swift b/glance/POCController.swift
+index 3db77d7..6643a65 100644
+--- a/glance/POCController.swift
++++ b/glance/POCController.swift
+@@ -43,7 +43,7 @@ final class POCController {
+     // MARK: - Session (Touch ID gate)
+ 
+     /// Must succeed before `savePassword()` or `injectStoredPassword()` will do anything.
+-    func unlockSession() async {
++    func unlockSession(showErrorAlert: Bool = false) async {
+         sessionError = nil
+         do {
+             try await Task.detached(priority: .userInitiated) {
+@@ -53,6 +53,7 @@ final class POCController {
+         } catch {
+             isSessionUnlocked = false
+             sessionError = GlanceDisplayText.message(for: error)
++            if showErrorAlert { GlanceDisplayText.presentCredentialError(error) }
+         }
+         // Only an unlock attempt can learn this (see `SecureCredentialManager.isSessionKeyMissing`).
+         hasUnreadableData = SecureCredentialManager.isSessionKeyMissing
+@@ -86,7 +87,7 @@ final class POCController {
+             statusMessage = "Password saved and encrypted."
+             hasStoredPassword = true
+         } catch {
+-            statusMessage = "Save failed: \(error.localizedDescription)"
++            statusMessage = String(localized: "Save failed: \(GlanceDisplayText.message(for: error))")
+         }
+     }
+ 
+@@ -153,7 +154,7 @@ final class POCController {
+             statusMessage = "Skipped: lock screen dismissed mid-injection."
+             return false
+         } catch {
+-            statusMessage = "Injection failed: \(error.localizedDescription)"
++            statusMessage = String(localized: "Injection failed: \(GlanceDisplayText.message(for: error))")
+             return false
+         }
+     }
+diff --git a/glance/SecureCredentialManager.swift b/glance/SecureCredentialManager.swift
+index 3293497..78183a8 100644
+--- a/glance/SecureCredentialManager.swift
++++ b/glance/SecureCredentialManager.swift
+@@ -28,7 +28,7 @@ enum SecureCredentialError: LocalizedError {
+         case .decryptionFailed:
+             return "Decryption failed. The stored credential may be corrupted."
+         case .sessionKeyUnavailable:
+-            return "Glance's data was encrypted on another Mac (ex. before a migration or Time Machine restore) and can't be read here. Clear all data on the About page to set Glance up again."
++            return "Glance can't find the key for your saved data. Try the original build or Mac before clearing data."
+         }
+     }
+ }
+@@ -41,8 +41,8 @@ extension Notification.Name {
+ }
+ 
+ enum SecureCredentialManager {
+-    nonisolated private static let sessionKeyAccount = "sessionKey"
+-    nonisolated private static let passwordBlobAccount = "encryptedPassword"
++    nonisolated private static let sessionKeyAccount = KeychainManager.Account(name: "sessionKey", requiresUserPresence: true)
++    nonisolated private static let passwordBlobAccount = KeychainManager.Account(name: "encryptedPassword", requiresUserPresence: false)
+ 
+     // MARK: - Session state (thread-safe via NSLock)
+ 
+@@ -113,7 +113,13 @@ enum SecureCredentialManager {
+     // MARK: - Public API
+ 
+     nonisolated static func hasStoredPassword() -> Bool {
+-        KeychainManager.exists(account: passwordBlobAccount)
++        (try? KeychainManager.exists(account: passwordBlobAccount)) ?? true
++    }
++
++    nonisolated private static func readSessionKey(context: LAContext) throws -> SymmetricKey {
++        let data = try KeychainManager.read(account: sessionKeyAccount, context: context)
++        guard data.count == 32 else { throw KeychainError.unexpectedData }
++        return SymmetricKey(data: data)
+     }
+ 
+     nonisolated static var authenticationMethodLabel: String {
+@@ -125,16 +131,14 @@ enum SecureCredentialManager {
+     /// macOS offers the Mac password when Touch ID is unavailable. Reuse the authenticated context for the session key.
+     nonisolated static func unlockSession(reason: String) async throws {
+         if cachedKey() != nil { return }
++        setSessionKeyMissing(false)
+ 
+         let context = LAContext()
+         let authenticated = try? await context.evaluatePolicy(.deviceOwnerAuthentication, localizedReason: reason)
+         guard authenticated == true else { throw KeychainError.authenticationFailed }
+ 
+-        // With an already-authenticated context this read can't prompt or be cancelled, so `itemNotFound` genuinely means
+-        // there is no key — unlike an interactive lookup, where a cancelled prompt also reported `errSecItemNotFound`.
+         do {
+-            let data = try KeychainManager.read(account: sessionKeyAccount, context: context)
+-            setCachedKey(SymmetricKey(data: data))
++            setCachedKey(try readSessionKey(context: context))
+             return
+         } catch KeychainError.itemNotFound {
+             // Fall through to first-run creation.
+@@ -142,38 +146,24 @@ enum SecureCredentialManager {
+ 
+         // No key at all, but minting one is still destructive if data is already encrypted under a previous key (e.g. a
+         // re-signed dev build) — refuse rather than silently render it unreadable forever.
+-        guard !hasSessionEncryptedData else {
++        if try KeychainManager.exists(account: passwordBlobAccount) || SecureFaceStore.exists {
+             setSessionKeyMissing(true)
+             throw SecureCredentialError.sessionKeyUnavailable
+         }
+ 
+         let key = SymmetricKey(size: .bits256)
+-        let access = try KeychainManager.makeUserPresenceAccessControl()
+-        try KeychainManager.save(
+-            account: sessionKeyAccount,
+-            data: key.withUnsafeBytes { Data($0) },
+-            accessControl: access
+-        )
+-
+-        // Read back through the gated path rather than trusting the write — proves the item is really readable with this
+-        // authentication. Reuses `context`, so no second prompt.
+-        let data = try KeychainManager.read(account: sessionKeyAccount, context: context)
+-        setCachedKey(SymmetricKey(data: data))
++        try KeychainManager.save(account: sessionKeyAccount, data: key.withUnsafeBytes { Data($0) })
++
++        setCachedKey(try readSessionKey(context: context))
+     }
+ 
+     /// Checked without needing the key itself, so this stays answerable precisely when the key can't be read.
+     nonisolated static var hasSessionEncryptedData: Bool {
+-        KeychainManager.exists(account: passwordBlobAccount) || SecureFaceStore.exists
++        hasStoredPassword() || SecureFaceStore.exists
+     }
+ 
+-    /// True once `unlockSession` has found encrypted data with no session key to read it — the state it refuses with
+-    /// `.sessionKeyUnavailable`. Typical after Migration Assistant or a Time Machine restore: the key is `ThisDeviceOnly` and
+-    /// stays on the old Mac, while the face store file (and possibly the password blob) comes across. Nothing can ever read
+-    /// that data again, so the only way forward is clearing it.
+-    ///
+-    /// Recorded by the unlock rather than queried, deliberately: any lookup of the user-presence session key outside an
+-    /// authenticated context — even an attributes-only existence check — raises its own system prompt. Only the unlock's
+-    /// already-authenticated read can tell "missing" apart without one.
++    /// The last authenticated lookup found encrypted data but no key visible to this build.
++    /// Don't probe the protected key separately: even an existence check can prompt.
+     nonisolated static var isSessionKeyMissing: Bool {
+         sessionLock.lock(); defer { sessionLock.unlock() }
+         return _sessionKeyMissing
+diff --git a/glance/Settings/Pages/PasswordSettingsPage.swift b/glance/Settings/Pages/PasswordSettingsPage.swift
+index c150ff4..1167d90 100644
+--- a/glance/Settings/Pages/PasswordSettingsPage.swift
++++ b/glance/Settings/Pages/PasswordSettingsPage.swift
+@@ -140,14 +140,11 @@ struct PasswordSettingsPage: View {
+         }
+     }
+ 
+-    /// Face samples must be deleted before the password/session key —
+-    /// `deletePassword()` clears the cached session key, and deleting the
+-    /// face store requires an unlocked session.
+     private func removePassword() {
++        defer { pocController.refreshCredentialStatus() }
+         do {
+-            FaceEnrollmentStore.shared.deleteAll()
+             try SecureCredentialManager.deletePassword()
+-            pocController.refreshCredentialStatus()
++            FaceEnrollmentStore.shared.deleteAll()
+             statusMessage = String(localized: "Password and face enrollment removed.")
+         } catch {
+             statusMessage = String(localized: "Couldn't remove: \(GlanceDisplayText.message(for: error))")
+diff --git a/glance/Settings/SessionLockButton.swift b/glance/Settings/SessionLockButton.swift
+index 406ac6e..f9e0507 100644
+--- a/glance/Settings/SessionLockButton.swift
++++ b/glance/Settings/SessionLockButton.swift
+@@ -67,7 +67,7 @@ struct SessionLockButton: View {
+         }
+         isUnlocking = true
+         Task {
+-            await pocController.unlockSession()
++            await pocController.unlockSession(showErrorAlert: true)
+             isUnlocking = false
+         }
+     }
+diff --git a/glance/Settings/SettingsControls.swift b/glance/Settings/SettingsControls.swift
+index 49891b0..80a5a14 100644
+--- a/glance/Settings/SettingsControls.swift
++++ b/glance/Settings/SettingsControls.swift
+@@ -584,8 +584,7 @@ struct SettingsIntroView: View {
+ /// The shared "Glance is off" screen every session-gated page shows while locked — the Places intro's layout, with a
+ /// lock. "Turn on" still goes through Touch ID; the prompt itself says so.
+ ///
+-/// If turning on failed because the session key is gone but its encrypted data isn't (a migrated or restored Mac),
+-/// "Turn on" can never succeed — so the button becomes "Clear all data", opening the same confirmation as About's row.
++/// If this build can't find the session key for existing data, offer the same confirmed reset as About.
+ struct GlanceOffStateView: View {
+     let isUnlocking: Bool
+     var error: String? = nil
+@@ -603,7 +602,7 @@ struct GlanceOffStateView: View {
+             SettingsIntroView(
+                 icon: "lock.trianglebadge.exclamationmark.fill",
+                 title: String(localized: "Glance can't read its data"),
+-                subtitle: String(localized: "It was encrypted on another Mac, likely before a migration or Time Machine restore. Clear all data to set Glance up again."),
++                subtitle: error,
+                 buttonTitle: String(localized: "Clear all data"),
+                 action: { withAnimation(SettingsMetrics.popupAnimation) { isConfirmingClear = true } }
+             )
+diff --git a/glance/glance-adhoc.entitlements b/glance/glance-adhoc.entitlements
+new file mode 100644
+index 0000000..15baa05
+--- /dev/null
++++ b/glance/glance-adhoc.entitlements
+@@ -0,0 +1,10 @@
++<?xml version="1.0" encoding="UTF-8"?>
++<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
++<plist version="1.0">
++<dict>
++	<key>com.apple.security.device.camera</key>
++	<true/>
++	<key>com.apple.security.personal-information.location</key>
++	<true/>
++</dict>
++</plist>
+diff --git a/glance/glanceApp.swift b/glance/glanceApp.swift
+index 2002c6c..5fecac5 100644
+--- a/glance/glanceApp.swift
++++ b/glance/glanceApp.swift
+@@ -468,7 +468,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, UNUser
+         if SecureCredentialManager.isSessionUnlocked {
+             environment.pocController.lockSession()
+         } else {
+-            Task { await environment.pocController.unlockSession() }
++            Task { await environment.pocController.unlockSession(showErrorAlert: true) }
+         }
+     }
+ 
+diff --git a/tools/adhoc_keychain_selftest.swift b/tools/adhoc_keychain_selftest.swift
+new file mode 100644
+index 0000000..67060be
+--- /dev/null
++++ b/tools/adhoc_keychain_selftest.swift
+@@ -0,0 +1,62 @@
++import Foundation
++import LocalAuthentication
++import Security
++
++#if !GLANCE_ADHOC_KEYCHAIN
++#error("Compile with -D GLANCE_ADHOC_KEYCHAIN")
++#endif
++
++@main
++struct AdHocKeychainSelfTest {
++    enum Failure: Error {
++        case unexpectedItem, unexpectedData, replacedKey, missingContextAccepted, authenticationFailed, rawError
++    }
++
++    static func main() async throws {
++        for status in [errSecMissingEntitlement, errSecDuplicateItem, errSecAuthFailed, OSStatus(-123456)] {
++            let message = KeychainError.osStatus(status).localizedDescription
++            guard !message.isEmpty, !message.contains("OSStatus"), !message.contains(String(status)) else {
++                throw Failure.rawError
++            }
++        }
++        let key = KeychainManager.Account(name: UUID().uuidString, requiresUserPresence: true)
++        let blob = KeychainManager.Account(name: UUID().uuidString, requiresUserPresence: false)
++        let original = Data(UUID().uuidString.utf8)
++        let replacement = Data(UUID().uuidString.utf8)
++        let context = LAContext()
++        guard try await context.evaluatePolicy(.deviceOwnerAuthentication, localizedReason: "Test Glance Keychain storage") else {
++            throw Failure.authenticationFailed
++        }
++
++        try KeychainManager.save(account: key, data: original)
++        defer { try? KeychainManager.delete(account: key) }
++        do {
++            try KeychainManager.save(account: key, data: replacement)
++            throw Failure.replacedKey
++        } catch KeychainError.osStatus(let status) where status == errSecDuplicateItem {}
++        do {
++            _ = try KeychainManager.read(account: key)
++            throw Failure.missingContextAccepted
++        } catch KeychainError.authenticationFailed {}
++        guard try KeychainManager.read(account: key, context: context) == original else { throw Failure.unexpectedData }
++
++        try KeychainManager.save(account: blob, data: original)
++        defer { try? KeychainManager.delete(account: blob) }
++        try KeychainManager.save(account: blob, data: replacement)
++        guard try KeychainManager.exists(account: blob),
++              try KeychainManager.read(account: blob) == replacement else { throw Failure.unexpectedData }
++
++        for _ in 0..<2 {
++            try KeychainManager.delete(account: blob)
++            try KeychainManager.delete(account: key)
++        }
++        if try KeychainManager.exists(account: blob) || KeychainManager.exists(account: key) {
++            throw Failure.unexpectedItem
++        }
++        do {
++            _ = try KeychainManager.read(account: blob)
++            throw Failure.unexpectedItem
++        } catch KeychainError.itemNotFound {}
++        print("Ad-hoc Keychain checks passed.")
++    }
++}
+-- 
+2.43.0
+
