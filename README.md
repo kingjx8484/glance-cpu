@@ -24,3 +24,5 @@ git am ../patches/*.patch
 xcodebuild -project glance.xcodeproj -scheme glance -configuration Release \
   -destination 'platform=macOS' CODE_SIGNING_ALLOWED=NO build
 ```
+- `patches/0003-*.patch` — Simplified Chinese localization, 412 strings.
+  See `LOCALIZATION-NOTES.md`.
